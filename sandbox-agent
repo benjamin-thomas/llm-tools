@@ -144,8 +144,8 @@ parser = OptionParser.new do |opts|
   opts.on("--[no-]wm", "i3 on the private screen, when installed (default: on)") { |wm| flags[:wm] = wm }
   opts.on("--write", "doctor only: append the missing declarations it found") { flags[:write] = true }
   opts.on("--setenv PAIR", "Extra env var as KEY=VALUE (repeatable)") { |pair| flags[:setenv] << pair }
-  opts.on("--git-write", "Let this session commit, without asking: config, hooks and",
-          "the other worktrees stay read-only (see \"Git write access\" in sandbox-lib.rb)") { flags[:git_write] = true }
+  opts.on("--git-write", "Let this session commit, without asking: in a linked worktree only,",
+          "history only (see \"Git write access\" in sandbox-lib.rb)") { flags[:git_write] = true }
   opts.on("--ip IP", "The session's own address: keep only it among the host: and expose:",
           "doors .sandbox-mounts declares (it narrows them, never adds)") { |ip| flags[:only_ip] = ip }
   opts.on("--share NAME:MODE", "Mount the host folder `sandbox-agent share-path <project> NAME`",
@@ -374,11 +374,17 @@ warn($stderr.tty? ? "\e[33m#{pending}\e[0m" : pending)
 # --git-write answers yes for a script that starts sessions nobody watches. A
 # flag is something a script, or an agent writing one, can pass on your behalf:
 # that is acceptable only because writing to .git no longer reaches the host —
-# config, hooks and the other worktrees stay read-only whatever the answer (see
-# "Git write access" in sandbox-lib.rb). Never let this flag grant more than
-# the question does.
+# only history is writable, config, hooks, the pointers and the other worktrees
+# stay read-only whatever the answer (see "Git write access" in sandbox-lib.rb).
+# Never let this flag grant more than the question does.
+#
+# A main checkout is never asked: its .git cannot be written safely.
+git_layout = SandboxLib.git_layout(project_dir)
 git_rw =
-  if flags[:git_write]
+  if git_layout && !SandboxLib.linked_worktree?(git_layout)
+    warn "A main checkout: .git stays read-only (commit from a linked worktree, or on the host)." if flags[:git_write] || $stdin.tty?
+    false
+  elsif flags[:git_write]
     true
   elsif $stdin.tty?
     $stderr.print "Let this session write to .git? [y/N] "
@@ -386,7 +392,7 @@ git_rw =
   else
     false
   end
-warn(git_rw ? "Starting with .git writable (config and hooks read-only)." : "Starting with .git read-only.")
+warn(git_rw ? "Starting with .git writable (history only: config, hooks and pointers read-only)." : "Starting with .git read-only.")
 
 home = ENV.fetch("HOME")
 args = SandboxLib.build_base_args(
@@ -612,7 +618,6 @@ end
 
 # Last, on the final arguments: whatever was added above, a launch that would
 # break an invariant does not happen. See "Invariants" in sandbox-lib.rb.
-git_layout = SandboxLib.git_layout(project_dir)
 SandboxLib.check_invariants!(args, git_dirs: git_layout ? [git_layout[:common_dir], git_layout[:git_dir]].uniq : [])
 
 args.push("--", *cmd)

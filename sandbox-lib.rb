@@ -179,8 +179,9 @@ module SandboxLib
   # --- Git write access ------------------------------------------------------
   #
   # Writing to .git is what lets an agent commit, and nearly all of .git is
-  # history: objects, refs, the index. A few entries are not history but code
-  # the HOST runs, the next time you run git on that repository yourself:
+  # history: objects, refs, logs. Nearly everything else is read by the HOST,
+  # the next time it runs git on that repository (you, your IDE, a prompt, a
+  # broker running `git status` on its own):
   #
   #   config, config.worktree  core.fsmonitor, core.hooksPath, aliases, filter
   #                            and diff drivers all name commands git executes
@@ -189,46 +190,95 @@ module SandboxLib
   #   modules/                 every submodule's own config and hooks
   #   worktrees/               the other worktrees' metadata, config.worktree
   #                            included: what runs when you work in them
-  #   the `.git` file          of a linked worktree: point it at a directory the
-  #                            agent wrote, and that directory's config is used
+  #   commondir, gitdir        where git looks for the common dir: a commondir
+  #                            created at the root, or rewritten in a worktree's
+  #                            metadata, points git at a config the agent wrote
+  #   the `.git` file          of a linked worktree, likewise
   #
-  # A writable one of these is a way out of the sandbox for any prompt injection
-  # that reaches the agent, so they are bound read-only over the writable .git,
-  # always, and the invariants below refuse a launch that would leave one
-  # writable. Do not widen this to fix a git command that fails here (git config,
-  # git worktree add, a submodule update): run that one on the host.
+  # A file that does not exist yet cannot be bound read-only, and git dies on
+  # an empty commondir, so it cannot be created in advance either: the root of
+  # the common dir is read-only as a whole, and only history is given back
+  # (GIT_HISTORY), minus what swaps the content of a reviewed SHA: refs/replace
+  # and objects/info (alternates). A linked worktree gets its own metadata dir
+  # (HEAD, index, rebase state) back too, minus its pointers and config.
+  #
+  # A main checkout keeps HEAD and the index at that very root, so its .git is
+  # never writable from a sandbox: commit from a linked worktree, or on the host.
+  # Do not widen this to fix a git command that fails here (git config, git
+  # worktree add, deleting a packed branch, gc): run that one on the host.
   #
   # What remains writable can still damage the repository — move or delete a
-  # branch, rewrite history — but no longer reaches the host. Missing entries are
-  # created first, empty, so the agent cannot create them instead.
-  GIT_HOST_CODE = %w[config config.worktree hooks info modules worktrees].freeze
+  # branch, rewrite history, swap a loose object for another (only `git fsck
+  # --full` sees it) — but no longer runs code on the host. Code that the host
+  # builds or installs from such a repository must come from a verified clone.
+  GIT_HOST_CODE = %w[config config.worktree hooks info modules worktrees commondir gitdir].freeze
+  GIT_HISTORY = %w[objects refs logs lfs].freeze
+  GIT_SWAPS = %w[refs/replace objects/info].freeze
+  WORKTREE_POINTERS = %w[commondir gitdir config.worktree].freeze
+
+  # Is this a linked worktree (own metadata under <common>/worktrees/)? Only
+  # those may get a writable .git.
+  def linked_worktree?(layout) = layout && layout[:git_dir] != layout[:common_dir]
 
   def protect_git_dir!(args, common_dir, own_dir)
-    %w[hooks info modules worktrees].each { |entry| FileUtils.mkdir_p(File.join(common_dir, entry)) }
-    FileUtils.touch(File.join(common_dir, "config.worktree"))
-    GIT_HOST_CODE.each { |entry| args.push(*ro(File.join(common_dir, entry))) }
-    return if own_dir == common_dir
+    args.push(*ro(common_dir))
+    %w[objects refs logs].each { |entry| FileUtils.mkdir_p(File.join(common_dir, entry)) }
+    GIT_HISTORY.each do |entry|
+      path = File.join(common_dir, entry)
+      args.push(*rw(path)) if File.directory?(path)
+    end
+    GIT_SWAPS.each do |entry|
+      FileUtils.mkdir_p(File.join(common_dir, entry))
+      args.push(*ro(File.join(common_dir, entry)))
+    end
 
-    # A linked worktree's own metadata (HEAD, index, rebase state) sits under
-    # worktrees/, read-only above: give it back, minus its config.
     args.push(*rw(own_dir))
-    own_config = File.join(own_dir, "config.worktree")
-    FileUtils.touch(own_config)
-    args.push(*ro(own_config))
+    FileUtils.touch(File.join(own_dir, "config.worktree"))
+    WORKTREE_POINTERS.each do |entry|
+      path = File.join(own_dir, entry)
+      args.push(*ro(path)) if File.exist?(path)
+    end
   end
 
   def bind_git_metadata!(args, repo_dir, writable:)
     layout = git_layout(repo_dir)
     return unless layout
 
-    dirs = [layout[:common_dir], layout[:git_dir]].uniq
+    if writable && !linked_worktree?(layout)
+      warn "#{repo_dir}: .git stays read-only, a main checkout's cannot be written safely " \
+           "(commit from a linked worktree, or on the host)."
+      writable = false
+    end
     if writable
-      dirs.each { |dir| args.push(*rw(dir)) }
       protect_git_dir!(args, layout[:common_dir], layout[:git_dir])
     else
-      dirs.each { |dir| args.push(*ro(dir)) }
+      [layout[:common_dir], layout[:git_dir]].uniq.each { |dir| args.push(*ro(dir)) }
     end
     args.push(*ro(layout[:git_file])) if layout[:git_file]
+  end
+
+  # Signs that git on the host may already be pointed elsewhere: a commondir at
+  # the root of a common dir, or a worktree's not naming its own common dir.
+  # Left by a sandbox from before the root was read-only, or by any other
+  # writer: refused until a human has looked. (git_layout follows a planted
+  # commondir, so `git_dir` is checked, not just what it resolved to.)
+  def git_redirections(git_dir)
+    problems = []
+    common =
+      if File.basename(File.dirname(git_dir)) == "worktrees" && File.file?(File.join(git_dir, "commondir"))
+        File.dirname(File.dirname(git_dir))
+      else
+        git_dir
+      end
+    planted = File.join(common, "commondir")
+    problems << "#{planted} exists: git on the host reads another directory's config" if File.exist?(planted)
+    Dir.glob(File.join(common, "worktrees", "*", "commondir")).each do |file|
+      target = File.expand_path(File.read(file).strip, File.dirname(file))
+      problems << "#{file} points at #{target}, not #{common}" unless target == common
+    rescue SystemCallError => e
+      problems << "#{file} unreadable: #{e.message}"
+    end
+    problems
   end
 
   # The one way to grant write access to a directory: code writable, git history
@@ -1117,13 +1167,17 @@ module SandboxLib
 
     # See "Git write access" above.
     (git_dirs + mounted_git_dirs(args, copies)).uniq.each do |git_dir|
-      # A linked worktree's own metadata dir (it names its common dir) has only
-      # config.worktree among these: git reads the rest from the common dir.
-      entries = File.file?(File.join(git_dir, "commondir")) ? ["config.worktree"] : GIT_HOST_CODE
+      git_redirections(git_dir).each { |problem| violations << "#{problem} (check it, then remove it on the host)" }
+
+      # A linked worktree's own metadata dir (it names its common dir): its
+      # pointers and config.worktree. Elsewhere, the root itself: whatever is
+      # created there, git on the host reads.
+      linked = File.file?(File.join(git_dir, "commondir")) && File.basename(File.dirname(git_dir)) == "worktrees"
+      entries = linked ? WORKTREE_POINTERS : ["", *GIT_HOST_CODE, *GIT_SWAPS]
       entries.each do |entry|
-        path = File.join(git_dir, entry)
+        path = entry.empty? ? git_dir : File.join(git_dir, entry)
         flag = effective_bind(args, path)
-        violations << "#{path} is writable: the host runs what it names" if %w[--bind --dev-bind --bind-try --dev-bind-try].include?(flag)
+        violations << "#{path} is writable: the host runs what it names" if writable_flags.include?(flag)
       end
     end
 
@@ -1629,6 +1683,10 @@ module SandboxLib
               "--setenv", "LANG", lang,
               *(ENV["EDITOR"] ? ["--setenv", "EDITOR", ENV["EDITOR"]] : []),
               *(!git_rw ? ["--setenv", "GIT_OPTIONAL_LOCKS", "0"] : []),
+              # gc and maintenance write at the root of .git, read-only here.
+              "--setenv", "GIT_CONFIG_COUNT", "2",
+              "--setenv", "GIT_CONFIG_KEY_0", "gc.auto", "--setenv", "GIT_CONFIG_VALUE_0", "0",
+              "--setenv", "GIT_CONFIG_KEY_1", "maintenance.auto", "--setenv", "GIT_CONFIG_VALUE_1", "false",
               *(ENV["DISABLE_AUTO_COMPACT"] ? ["--setenv", "DISABLE_AUTO_COMPACT", "1"] : []),
               *(ENV["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] ? ["--setenv", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", ENV["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]] : []),
               *(ENV["XDG_RUNTIME_DIR"] ? ["--setenv", "XDG_RUNTIME_DIR", ENV["XDG_RUNTIME_DIR"]] : []),
