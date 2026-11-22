@@ -770,13 +770,19 @@ module SandboxLib
 
   # What the desktop runs on the host, outside any sandbox: the native
   # messaging hosts Chrome starts for an extension and the manifests that name
-  # them, and the extensions GNOME Shell runs inside itself. Writing any of
+  # them, the extensions GNOME Shell runs inside itself, the IDEs' extensions. Writing any of
   # them is running code on the host, so none is ever writable from inside.
   # quota-gauges installs into each (quota_gauges/install.py).
   def host_run_paths(home) = [
     "#{home}/.local/lib/quota-gauges",
     "#{home}/.config/google-chrome/NativeMessagingHosts",
     "#{home}/.local/share/gnome-shell/extensions",
+    # Electron IDEs: extensions, tasks, settings naming commands.
+    "#{home}/.vscode",
+    "#{home}/.config/Code",
+    "#{home}/.devin",
+    "#{home}/.config/Devin",
+    "#{home}/.codeium",
   ]
 
   # Toolchains the host builds and runs with: compilers, interpreters and the
@@ -1450,31 +1456,9 @@ module SandboxLib
     vibe_dir = "#{home}/.vibe"
     args.push(*rw(vibe_dir)) if File.directory?(vibe_dir)
 
-    # VS Code / Devin Desktop (Electron IDEs). The binaries resolve under
-    # /usr/share (already mounted ro), so only the per-user state under $HOME
-    # needs binding — and rw, since Electron writes caches, lock files and
-    # state DBs continuously. VS Code keeps user data in ~/.config/Code and
-    # extensions in ~/.vscode; Devin (a VS Code fork) mirrors this with
-    # ~/.config/Devin + ~/.devin, plus a small ~/.config/devin (cli/config).
-    vscode_config = "#{home}/.config/Code"
-    vscode_exts   = "#{home}/.vscode"
-    devin_config  = "#{home}/.config/Devin"
-    devin_cli     = "#{home}/.config/devin"
-    devin_exts    = "#{home}/.devin"
-    args.push(*rw(vscode_config)) if File.directory?(vscode_config)
-    args.push(*rw(vscode_exts))   if File.directory?(vscode_exts)
-    args.push(*rw(devin_config))  if File.directory?(devin_config)
-    args.push(*rw(devin_cli))     if File.directory?(devin_cli)
-    args.push(*rw(devin_exts))    if File.directory?(devin_exts)
-    # Devin's agent backend ("devin acp", a Rust binary from the windsurf/codeium
-    # stack) keeps state outside ~/.config/Devin: logs + sessions.db live under
-    # ~/.local/share/devin, which falls under the ro ~/.local mount above — overlay
-    # it rw or the binary panics with ReadOnlyFilesystem creating its rolling log.
-    # ~/.codeium holds the matching codeium/windsurf auth + state.
-    devin_share = "#{home}/.local/share/devin"
-    codeium_dir = "#{home}/.codeium"
-    args.push(*rw(devin_share)) if File.directory?(devin_share)
-    args.push(*rw(codeium_dir)) if File.directory?(codeium_dir)
+    # No Electron IDE (VS Code, Devin, Windsurf/codeium): their dirs hold the
+    # extensions, tasks and settings the host's IDE runs, so they are never
+    # mounted (see host_run_paths). An IDE started inside starts blank.
 
     # MoonBit toolchain (~/.moon): read-only, the host's IDE spawns
     # ~/.moon/bin/moon-lsp. A project whose builds write its registry declares

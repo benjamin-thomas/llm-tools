@@ -234,6 +234,25 @@ class SandboxInvariantsTest < Minitest::Test
     end
   end
 
+  # Electron IDEs on the host run their extensions, tasks and settings from
+  # these: never writable, and a launch does not mount them at all.
+  def test_ide_dirs_are_never_writable
+    %w[.vscode .config/Code .devin .config/Devin .codeium].each do |dir|
+      refute_empty violations(base + rw("#{@home}/#{dir}") + hide_daemons), dir
+    end
+  end
+
+  def test_a_launch_mounts_no_ide_dir
+    home = ENV.fetch("HOME")
+    Dir.mktmpdir("invariants-project-") do |project|
+      args = SandboxLib.build_base_args(project, git_rw: false)
+      %w[.vscode .config/Code .devin .config/Devin .config/devin .codeium .local/share/devin].each do |dir|
+        refute SandboxLib.effective_bind(args, "#{home}/#{dir}") == "--bind", dir
+        refute_includes args, "#{home}/#{dir}", dir
+      end
+    end
+  end
+
   def test_host_toolchains_may_be_read
     assert_empty violations(base + ro("#{@home}/.rbenv") + ro("#{@home}/.nvm") + hide_daemons)
   end
