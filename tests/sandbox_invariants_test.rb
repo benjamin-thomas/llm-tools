@@ -199,6 +199,41 @@ class SandboxInvariantsTest < Minitest::Test
     assert_match(/copy:~\/\.rbenv/, violations(base + rw("#{@home}/.rbenv")).join("\n"))
   end
 
+  # Mounted rw by sandbox-agent itself until now (GOPATH, asdf, moon), or by
+  # projects (cargo builds run build.rs from registry/src on the host, gradle
+  # runs its distributions and plugin jars...).
+  def test_more_host_toolchains_are_never_writable
+    %w[go go/bin .asdf .moon .cargo .cargo/registry .rustup .gradle .hex .mix .elm .bun .local/share/.burrito].each do |dir|
+      refute_empty violations(base + rw("#{@home}/#{dir}") + hide_daemons), dir
+    end
+  end
+
+  # The real launch: none of them writable, whatever this machine has.
+  def test_a_launch_mounts_no_toolchain_writable
+    home = ENV.fetch("HOME")
+    Dir.mktmpdir("invariants-project-") do |project|
+      args = SandboxLib.build_base_args(project, git_rw: false)
+      writable = args.each_cons(2).select { |flag, _| flag == "--bind" }.map(&:last)
+      %W[#{home}/go #{home}/.asdf #{home}/.moon].each do |dir|
+        refute_includes writable, dir
+      end
+    end
+  end
+
+  # Go builds and installs into the sandboxes' own GOPATH, warm from the
+  # host's module cache, read as a proxy (verified against go.sum).
+  def test_go_writes_to_the_sandboxes_own_gopath
+    home = ENV.fetch("HOME")
+    Dir.mktmpdir("invariants-project-") do |project|
+      args = SandboxLib.build_base_args(project, git_rw: false)
+      skip "no go on PATH" unless SandboxLib.detect_go_paths
+      env = args.each_cons(3).select { |flag, _, _| flag == "--setenv" }.to_h { |_, k, v| [k, v] }
+      assert_equal "#{home}/.cache/go-path", env["GOPATH"]
+      assert_match(%r{\Afile://.*/pkg/mod/cache/download,}, env["GOPROXY"])
+      assert_includes env["PATH"].split(":"), "#{home}/.cache/go-path/bin"
+    end
+  end
+
   def test_host_toolchains_may_be_read
     assert_empty violations(base + ro("#{@home}/.rbenv") + ro("#{@home}/.nvm") + hide_daemons)
   end

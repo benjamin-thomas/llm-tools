@@ -10,17 +10,16 @@
 # PENDING — known holes, not fixed yet. Agents: when asked to change this file
 # or sandbox-agent, remind the user of these before anything else.
 #
-# 1. Some toolchains are still writable. A sandboxed agent that writes where
+# 1. Some host code is still writable. A sandboxed agent that writes where
 #    the host runs code from plants code that runs outside the next time the
 #    user invokes ruby, node, claude... on the host. The fix is copy: (see
 #    "Copies"): the sandboxes get their own copy, writable, and the host never
-#    reads it. Done: a launch mounting writable ghcup, the cabal config and
-#    store, rbenv, bundler or nvm is refused (host_toolchain_paths), as is any
-#    part of the host's ~/.cache (see "~/.cache"). Left: other toolchains a
-#    .sandbox-mounts may still grant rw (cargo, bun, gradle, hex, elm...), and
-#    the ones this code mounts rw itself (asdf, GOPATH, moon, the agents'
-#    binaries under ~/.local/share and their own dirs): add each to
-#    host_toolchain_paths once its projects declare copy: instead.
+#    reads it. Done: a launch mounting writable any of host_toolchain_paths
+#    (ghcup, cabal, rbenv, bundler, nvm, GOPATH, asdf, moon, cargo, rustup,
+#    gradle, hex, mix, elm, bun, burrito) is refused, as is any part of the
+#    host's ~/.cache (see "~/.cache"). Left: what a .sandbox-mounts may still
+#    grant rw that is not on that list, and the agents' own dirs (see
+#    "Agents" in build_base_args).
 #
 # 2. Dev servers may run on the host. Some dev setups start their servers in a
 #    host terminal, from source and node_modules the agent writes: the same
@@ -89,12 +88,15 @@ module SandboxLib
                    .find { |p| File.file?(p) && File.executable?(p) }
     return nil unless go
 
-    out, _err, status = Open3.capture3(go, "env", "GOROOT", "GOPATH")
+    out, _err, status = Open3.capture3(go, "env", "GOROOT", "GOPATH", "GOPROXY")
     return nil unless status.success?
 
-    root, path = out.lines(chomp: true)
-    { root: root, path: path.to_s.split(File::PATH_SEPARATOR).first }
+    root, path, proxy = out.lines(chomp: true)
+    { root: root, path: path.to_s.split(File::PATH_SEPARATOR).first, proxy: proxy.to_s.empty? || proxy == "off" ? nil : proxy }
   end
+
+  # The sandboxes' own GOPATH (module cache, `go install`), in their ~/.cache.
+  def sandbox_gopath(home) = "#{home}/.cache/go-path"
 
 
   def ro(src, dest = src) = ["--ro-bind", src, dest]
@@ -396,7 +398,7 @@ module SandboxLib
     { glob: "Gemfile",          name: "Ruby (rbenv)",
       lines: ["copy:~/.rbenv", "copy:~/.bundle", "path:~/.rbenv/shims", "path:~/.rbenv/bin"] },
     { glob: "Cargo.toml",       name: "Rust (rustup + cargo)",
-      lines: ["ro:~/.rustup", "rw:~/.cargo", "path:~/.cargo/bin"] },
+      lines: ["ro:~/.rustup", "copy:~/.cargo", "path:~/.cargo/bin"] },
     { glob: "dune-project",     name: "OCaml (opam)",
       lines: ["ro:~/.opam", "path:~/.opam/<switch>/bin"] },
     { glob: "pyproject.toml",   name: "Python — pick your tool",
@@ -788,6 +790,17 @@ module SandboxLib
     "#{home}/.rbenv",
     "#{home}/.bundle",
     "#{home}/.nvm",
+    "#{home}/go",                 # GOPATH: gopls and `go install`ed tools, the module cache
+    "#{home}/.asdf",
+    "#{home}/.moon",
+    "#{home}/.cargo",             # build.rs runs from registry/src, unverified
+    "#{home}/.rustup",
+    "#{home}/.gradle",            # its distributions, plugin jars
+    "#{home}/.hex",
+    "#{home}/.mix",
+    "#{home}/.elm",
+    "#{home}/.bun",
+    "#{home}/.local/share/.burrito",
   ]
 
   # Caches the host runs code from, hidden behind a private tmpfs even inside
@@ -1463,21 +1476,21 @@ module SandboxLib
     args.push(*rw(devin_share)) if File.directory?(devin_share)
     args.push(*rw(codeium_dir)) if File.directory?(codeium_dir)
 
-    # MoonBit toolchain (~/.moon): the IDE spawns ~/.moon/bin/moon-lsp by absolute
-    # path, and `moon` writes build/registry caches here, so mount rw (like cargo).
-    # Its bin/ is added to PATH below so the moon CLI and the tools it shells out
-    # to (moonc, moonfmt, ...) resolve in the sandbox terminal too.
+    # MoonBit toolchain (~/.moon): read-only, the host's IDE spawns
+    # ~/.moon/bin/moon-lsp. A project whose builds write its registry declares
+    # copy:~/.moon. Its bin/ is added to PATH below so the moon CLI and the
+    # tools it shells out to (moonc, moonfmt, ...) resolve.
     moon_dir = "#{home}/.moon"
-    args.push(*rw(moon_dir)) if File.directory?(moon_dir)
+    args.push(*ro(moon_dir)) if File.directory?(moon_dir)
 
     # asdf version manager. The `asdf` binary lives in ~/.local/bin (already on
     # PATH), but its data dir (ASDF_DATA_DIR, default ~/.asdf) holds the plugins,
-    # installs, shims and downloads — hidden by the tmpfs home. Mount it rw (asdf
-    # writes downloads/, installs/, tmp/), add its shims/ to PATH below, and pass
-    # ASDF_DATA_DIR through so a non-default location is honoured.
+    # installs and shims the host runs: read-only, its shims/ on PATH below, and
+    # ASDF_DATA_DIR passed through so a non-default location is honoured. A
+    # project that installs versions from inside declares copy:~/.asdf.
     asdf_dir = ENV["ASDF_DATA_DIR"]&.then { |d| File.expand_path(d) } || "#{home}/.asdf"
     if File.directory?(asdf_dir)
-      args.push(*rw(asdf_dir))
+      args.push(*ro(asdf_dir))
       # Older installs are a git clone, and so is every plugin: `asdf update` and
       # `asdf plugin update` run git there, on the host. See "Git write access".
       [asdf_dir, *Dir.glob(File.join(asdf_dir, "plugins", "*"))].each do |repo|
@@ -1486,13 +1499,22 @@ module SandboxLib
     end
 
     # Go toolchain + GOPATH, tracking whatever `go` is on the caller's PATH (see
-    # detect_go_paths). GOROOT is mounted ro; GOPATH rw (module cache + 'go install'
-    # bins). Both bin dirs go on PATH below. GOCACHE (~/.cache/go-build) is the
-    # sandboxes' own, like the rest of ~/.cache.
+    # detect_go_paths). Both read-only: the host runs the tools `go install` put
+    # in GOPATH/bin (gopls, from the editor) and builds from its module cache
+    # without verifying it again. The sandboxes build and install into a GOPATH
+    # of their own under ~/.cache, warm from the host's module cache, read as a
+    # file:// proxy: what comes through is checked against go.sum like a
+    # download. GOCACHE (~/.cache/go-build) is the sandboxes' own too.
     go_paths = detect_go_paths
+    go_env = {}
     if go_paths
       args.push(*ro(go_paths[:root])) if go_paths[:root] && File.directory?(go_paths[:root])
-      args.push(*rw(go_paths[:path])) if go_paths[:path] && File.directory?(go_paths[:path])
+      if go_paths[:path] && File.directory?(go_paths[:path])
+        args.push(*ro(go_paths[:path]))
+        host_downloads = File.join(go_paths[:path], "pkg", "mod", "cache", "download")
+        go_env["GOPROXY"] = ["file://#{host_downloads}", go_paths[:proxy] || "https://proxy.golang.org,direct"].join(",")
+      end
+      go_env["GOPATH"] = sandbox_gopath(home)
     end
 
     # bun: globally-installed CLIs (opencode, etc.) live under ~/.bun as standalone
@@ -1668,7 +1690,7 @@ module SandboxLib
       *(File.directory?("#{grok_dir}/bin") ? ["#{grok_dir}/bin"] : []),
       *(File.directory?("#{opencode_dir}/bin") ? ["#{opencode_dir}/bin"] : []),
       *(File.directory?("#{asdf_dir}/shims") ? ["#{asdf_dir}/shims"] : []),
-      *(go_paths ? [go_paths[:root], go_paths[:path]].compact.map { |d| "#{d}/bin" } : []),
+      *(go_paths ? [go_paths[:root], sandbox_gopath(home), go_paths[:path]].compact.map { |d| "#{d}/bin" } : []),
       *(File.directory?("#{bun_dir}/bin") ? ["#{bun_dir}/bin"] : []),
       "/usr/local/bin", "/usr/bin", "/bin",
     ].compact
@@ -1691,6 +1713,7 @@ module SandboxLib
               *(ENV["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] ? ["--setenv", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", ENV["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]] : []),
               *(ENV["XDG_RUNTIME_DIR"] ? ["--setenv", "XDG_RUNTIME_DIR", ENV["XDG_RUNTIME_DIR"]] : []),
               *(ENV["ASDF_DATA_DIR"] ? ["--setenv", "ASDF_DATA_DIR", ENV["ASDF_DATA_DIR"]] : []),
+              *go_env.flat_map { |key, value| ["--setenv", key, value] },
               *(ENV["PRIME_AGENT_CODING_AGENT_DIR"] ? ["--setenv", "PRIME_AGENT_CODING_AGENT_DIR", ENV["PRIME_AGENT_CODING_AGENT_DIR"]] : []),
               *extra_env.flat_map do |pair|
                 key, value = pair.split("=", 2)
