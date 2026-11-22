@@ -228,7 +228,8 @@ parser = OptionParser.new do |opts|
   opts.separator "Auto-mounted when present on the host (no .sandbox-mounts needed):"
   opts.separator "  Chrome/Chromium install dir — for projects driving a CDP browser"
   opts.separator "  /dev/shm tmpfs              — required by Chrome and many tools"
-  opts.separator "  Go toolchain + GOPATH       — tracks whichever `go` is on your PATH"
+  opts.separator "  Go toolchain + GOPATH       — tracks whichever `go` is on your PATH, read-only;"
+  opts.separator "                                builds and installs go to ~/.cache/go-path"
   opts.separator ""
   opts.separator "Projects can provide a .sandbox-mounts file for extra mounts:"
   opts.separator "  ro:/path          — read-only mount"
@@ -361,9 +362,9 @@ end
 # Shown at every launch, right where you stop to answer the .git question, until
 # the PENDING items at the top of sandbox-lib.rb are done. Delete it with them.
 pending = <<~TXT
-  ⚠ PENDING sandbox hardening: some toolchains (cargo, asdf, GOPATH...) are rw
-    and dev servers may run on the host — sandbox-written code can still run
-    outside. See PENDING in sandbox-lib.rb.
+  ⚠ PENDING sandbox hardening: a .sandbox-mounts rw: line off the toolchain
+    list, the agents' state, and dev servers run on the host can still run
+    sandbox-written code outside. See PENDING in sandbox-lib.rb.
 TXT
 warn($stderr.tty? ? "\e[33m#{pending}\e[0m" : pending)
 
@@ -395,11 +396,21 @@ git_rw =
 warn(git_rw ? "Starting with .git writable (history only: config, hooks and pointers read-only)." : "Starting with .git read-only.")
 
 home = ENV.fetch("HOME")
+
+# This launch's own directory: the multiplexer's socket (see below), the
+# agents' private config copies (see "Agents" in sandbox-lib.rb). Under
+# $XDG_RUNTIME_DIR rather than /tmp: that is where per-user sockets belong
+# (yours alone, in memory, cleared at logout). /tmp only if it is missing.
+runtime_dir = ENV["XDG_RUNTIME_DIR"]
+runtime_dir = nil unless runtime_dir && File.directory?(runtime_dir)
+socket_dir = Dir.mktmpdir("sandbox-agent-", runtime_dir)
+
 args = SandboxLib.build_base_args(
   project_dir,
   git_rw: git_rw,
   command: cmd.first,
-  extra_env: flags[:setenv]
+  extra_env: flags[:setenv],
+  private_dir: socket_dir
 )
 
 begin
@@ -417,11 +428,6 @@ end
 # HERDR_SOCKET_PATH; both host sockets are additionally out of reach because
 # $HOME is a tmpfs and neither /tmp nor ~/.config/herdr is mounted through.
 
-# Under $XDG_RUNTIME_DIR rather than /tmp: that is where per-user sockets belong
-# (yours alone, in memory, cleared at logout). /tmp only if it is missing.
-runtime_dir = ENV["XDG_RUNTIME_DIR"]
-runtime_dir = nil unless runtime_dir && File.directory?(runtime_dir)
-socket_dir = Dir.mktmpdir("sandbox-agent-", runtime_dir)
 args.push(*rw(socket_dir))
 
 opencode_data = SandboxLib.seed_opencode_data(socket_dir)

@@ -2,6 +2,7 @@
 # Run: ruby tests/sandbox_agents_test.rb
 
 require "minitest/autorun"
+require "json"
 require "tmpdir"
 require_relative "../sandbox-lib"
 
@@ -149,6 +150,120 @@ class SandboxAgentsTest < Minitest::Test
   def test_opencode_data_is_not_seeded_without_opencode
     Dir.mktmpdir("agents-session-") do |session|
       assert_nil SandboxLib.seed_opencode_data(session, opencode: File.join(session, "missing"))
+    end
+  end
+
+  # --- what the host runs from the agents' dirs ---------------------------
+
+  def agent_home(home)
+    FileUtils.touch(File.join(home, ".gitconfig"))
+    %w[.claude/hooks .claude/skills .claude/plugins/cache .claude/projects .codex/skills .codex/sessions
+       .local/share/claude/versions .local/state/claude/locks .agents/skills .pi/agent/bin .pi/agent/extensions
+       .pi/agent/sessions .grok/bin .grok/sessions].each { |dir| FileUtils.mkdir_p(File.join(home, dir)) }
+    File.write(File.join(home, ".claude/settings.json"), %({"theme":"dark"}))
+    File.write(File.join(home, ".claude.json"), %({"projects":{}}))
+    File.write(File.join(home, ".codex/config.toml"), "model = \"x\"\n")
+    File.write(File.join(home, ".codex/hooks.json"), "{}")
+    File.write(File.join(home, ".local/share/claude/versions/1.0"), "binary")
+  end
+
+  def launch(home, project, private_dir: nil)
+    args = nil
+    with_home(home) { capture_io { args = SandboxLib.build_base_args(project, git_rw: false, private_dir: private_dir) } }
+    args
+  end
+
+  # Binaries, hooks, skills, plugins: the host runs them the next time the
+  # agent starts there. State (sessions, projects) stays writable.
+  def test_agent_code_is_read_only_and_state_writable
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        %w[.claude/hooks .claude/skills .claude/plugins/cache .codex/skills .codex/hooks.json
+           .local/share/claude/versions/1.0 .agents/skills .pi/agent/bin .pi/agent/extensions .grok/bin].each do |path|
+          assert_equal "--ro-bind", SandboxLib.effective_bind(args, File.join(home, path)), path
+        end
+        %w[.claude/projects .codex/sessions .pi/agent/sessions .grok/sessions .local/state/claude/locks].each do |path|
+          assert_equal "--bind", SandboxLib.effective_bind(args, File.join(home, path)), path
+        end
+        # (A fake home lacks what hides some daemons: only the agents' rules here.)
+        refute_match(/the host runs the agent/, SandboxLib.invariant_violations(args, home: home, uid: Process.uid).join("\n"))
+      end
+    end
+  end
+
+  # Config the agent rewrites as it runs, but which names commands the host
+  # runs (hooks, MCP servers, the status line): each sandbox gets its own copy,
+  # taken at launch, never read back.
+  def test_agent_config_is_a_private_copy
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        Dir.mktmpdir("agents-private-") do |private_dir|
+          args = launch(home, project, private_dir: private_dir)
+          %w[.claude/settings.json .claude.json .codex/config.toml].each do |path|
+            dest = File.join(home, path)
+            bind = args.each_cons(3).select { |flag, _, d| flag == "--bind" && d == dest }.last
+            refute_nil bind, path
+            assert bind[1].start_with?(File.join(private_dir, "")), path
+            File.write(bind[1], "changed inside")
+            refute_equal "changed inside", File.read(dest), path
+          end
+        end
+      end
+    end
+  end
+
+  # The project the user started the sandbox on is trusted in the copy: the
+  # host never learns of a trust given inside, so it would be asked every time.
+  def test_the_claude_copy_trusts_the_project
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        Dir.mktmpdir("agents-private-") do |private_dir|
+          args = launch(home, project, private_dir: private_dir)
+          src = args.each_cons(3).select { |flag, _, d| flag == "--bind" && d == File.join(home, ".claude.json") }.last[1]
+          assert JSON.parse(File.read(src)).dig("projects", project, "hasTrustDialogAccepted")
+        end
+      end
+    end
+  end
+
+  # Without a place for copies, the config is read-only rather than shared.
+  def test_without_a_private_dir_agent_config_is_read_only
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        assert_equal "--ro-bind", SandboxLib.effective_bind(args, File.join(home, ".claude/settings.json"))
+        assert_equal "--ro-bind", SandboxLib.effective_bind(args, File.join(home, ".codex/config.toml"))
+      end
+    end
+  end
+
+  def test_writable_agent_code_is_a_violation
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project) + SandboxLib.rw(File.join(home, ".claude/hooks"))
+        assert_match(%r{\.claude/hooks is writable}, SandboxLib.invariant_violations(args, home: home, uid: Process.uid).join("\n"))
+      end
+    end
+  end
+
+  # bwrap cannot bind over a symlink, and a symlink in a writable dir can be
+  # replaced: the launch says so instead of failing.
+  def test_a_symlinked_agent_entry_is_reported
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      File.write(File.join(home, "statusline.rb"), "")
+      File.symlink(File.join(home, "statusline.rb"), File.join(home, ".claude/statusline.rb"))
+      Dir.mktmpdir("agents-project-") do |project|
+        err = nil
+        with_home(home) { _, err = capture_io { SandboxLib.build_base_args(project, git_rw: false) } }
+        assert_match(%r{\.claude/statusline\.rb is a symlink}, err)
+      end
     end
   end
 end

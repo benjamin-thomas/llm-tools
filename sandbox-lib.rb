@@ -815,6 +815,105 @@ module SandboxLib
   # not leave them for the next either.
   def host_code_caches(home) = ["#{home}/.cache/opencode"]
 
+  # --- Agents ----------------------------------------------------------------
+  #
+  # The agents' own dirs come through writable: they write sessions, history,
+  # tokens as they run. But the host runs the same agents from the same dirs,
+  # so a few entries in them are code the host runs: the binaries, hooks,
+  # skills, plugins, extensions, and the config that names commands (hooks,
+  # MCP servers, a status line). Writable, any of them runs a sandbox's code
+  # on the host the next time that agent starts there.
+  #
+  # AGENT_CODE is bound read-only over the writable dirs, last, so nothing
+  # undoes it (and the invariants refuse a launch that would). AGENT_CONFIG,
+  # which the agents rewrite as they run (a theme, a trust, an effort level),
+  # is a private copy per sandbox, taken at launch, never read back: a change
+  # made inside is lost, and the host's config is changed on the host.
+  #
+  # Self-update cannot work inside (the binaries are read-only): update on the
+  # host. A missing entry is skipped, not created; a symlink cannot be bound
+  # over, and a writable dir lets it be replaced: the launch warns, see
+  # agent_symlinks.
+  AGENT_CODE = %w[
+    .local/share/claude
+    .claude/hooks .claude/skills .claude/commands .claude/agents .claude/output-styles
+    .claude/plugins .claude/CLAUDE.md .claude/statusline.rb
+    .codex/AGENTS.md .codex/hooks.json .codex/herdr-agent-state.sh .codex/rules .codex/skills
+    .codex/plugins .codex/packages .codex/prompts
+    .agents
+    .grok/bin .grok/downloads .grok/vendor .grok/bundled .grok/hooks .grok/disabled-hooks
+    .grok/installed-plugins .grok/statusline.rb
+    .pi/agent/bin .pi/agent/extensions .pi/agent/npm .pi/agent/scripts .pi/agent/skills
+    .pi/agent/prompts .pi/agent/install .pi/agent/AGENTS.md
+    .omp/natives .omp/plugins .omp/agent/extensions .omp/agent/mcp.json
+    .kimi-code/bin
+    .vibe/agents .vibe/skills .vibe/prompts
+    .prime/agent/extensions .prime/agent/kernel-venv
+    .wakatime
+  ].freeze
+
+  AGENT_CONFIG = %w[
+    .claude/settings.json .claude.json .codex/config.toml .grok/config.toml
+    .pi/agent/settings.json .omp/agent/config.yml .kimi/config.toml .vibe/config.toml
+  ].freeze
+
+  # What wakatime-cli writes beside itself: its offline queue (the host sends
+  # it later), its own state. Logs go to the sandbox's /tmp.
+  WAKATIME_STATE = %w[offline_heartbeats.bdb ai-timestamps wakatime-internal.cfg wakatime-internal-ai-parsing.json].freeze
+
+  def agent_code_paths(home) = AGENT_CODE.map { |entry| File.join(home, entry) }
+
+  # Entries a sandbox could replace, the host then running the replacement.
+  def agent_symlinks(home) = agent_code_paths(home).select { |path| File.symlink?(path) }
+
+  # Binds each existing AGENT_CODE entry read-only, and its writable state
+  # back where one lives inside it.
+  def protect_agent_code!(args, home)
+    agent_code_paths(home).each do |path|
+      next if File.symlink?(path) || !File.exist?(path)
+
+      args.push(*ro(path))
+    end
+    WAKATIME_STATE.each do |entry|
+      path = File.join(home, ".wakatime", entry)
+      args.push(*rw(path)) if File.exist?(path) && !File.symlink?(path)
+    end
+    agent_symlinks(home).each do |path|
+      warn "#{path.sub(home, "~")} is a symlink: a sandbox can replace it, and the host would run " \
+           "the replacement. Point its users at #{File.realpath(path).sub(home, "~") rescue "its target"} instead, then remove it."
+    end
+  end
+
+  # Each AGENT_CONFIG file: a private copy under `private_dir` when there is
+  # one, else read-only. The project the sandbox runs on is trusted in Claude's
+  # copy: a trust given inside never reaches the host, so it would be asked at
+  # every launch.
+  def bind_agent_config!(args, home, project_dir, private_dir)
+    AGENT_CONFIG.each do |entry|
+      path = File.join(home, entry)
+      next unless File.file?(path)
+
+      unless private_dir
+        args.push(*ro(path))
+        next
+      end
+      copy = File.join(private_dir, "agent-config", entry.delete_prefix(".").tr("/", "-"))
+      FileUtils.mkdir_p(File.dirname(copy), mode: 0o700)
+      content = File.read(path)
+      content = trust_project(content, project_dir) if entry == ".claude.json"
+      File.write(copy, content, perm: 0o600)
+      args.push(*rw(copy, path))
+    end
+  end
+
+  def trust_project(claude_json, project_dir)
+    config = JSON.parse(claude_json)
+    ((config["projects"] ||= {})[project_dir] ||= {})["hasTrustDialogAccepted"] = true
+    JSON.generate(config)
+  rescue JSON::ParserError
+    claude_json
+  end
+
   # --- ~/.cache ----------------------------------------------------------------
   #
   # NEVER mount the host's ~/.cache, or any part of it, writable. The host runs
@@ -1168,6 +1267,13 @@ module SandboxLib
       flag = effective_mount(args, dir)
       violations << "#{dir} is writable: the host runs code from it" if writable_flags.include?(flag)
     end
+    # See "Agents" (the state wakatime-cli writes beside itself apart).
+    agent_code_paths(home).each do |path|
+      next unless File.exist?(path) && !File.symlink?(path)
+      next unless writable_flags.include?(effective_mount(args, path))
+
+      violations << "#{path} is writable: the host runs the agent from it"
+    end
     # See "~/.cache": by its source, wherever it is mounted inside.
     host_cache = "#{home}/.cache"
     args.each_with_index do |arg, i|
@@ -1228,7 +1334,10 @@ module SandboxLib
   # command  the executable that will run inside, when the caller knows it. Only
   #          used to resolve a symlinked launcher's target (a CLI whose binary
   #          lives beside the state it writes), so nil is fine.
-  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [])
+  #
+  # private_dir  a directory of this launch's own, removed after it, for the
+  #          agents' private config copies (see "Agents"); nil binds it read-only.
+  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], private_dir: nil)
     # Before anything else: no sandbox may start while the host X server would
     # admit it.
     SandboxX11.close_host_display!
@@ -1320,7 +1429,7 @@ module SandboxLib
     codex_dir   = "#{home}/.codex"
     args.push(*ro(local_dir))    if File.directory?(local_dir)
     args.push(*rw(claude_dir))   if File.directory?(claude_dir)
-    args.push(*rw(claude_json))  if File.exist?(claude_json)
+    # ~/.claude.json: a private copy, see bind_agent_config!.
     # ~/.claude comes through rw, symlinks and all, so a statusline.rb linked out
     # to a repo dangles in every other project's sandbox. Mount the target ro --
     # the host runs this file on a timer, outside the sandbox. Skipped when it is
@@ -1336,13 +1445,12 @@ module SandboxLib
         args.push(*ro(target))
       end
     end
-    # Native Claude Code install: runtime state/lock + versioned binaries live under
-    # ~/.local, which is mounted read-only above. Overlay these subtrees rw so the
-    # native `claude` binary can take its launch lock and self-manage versions.
+    # Native Claude Code install: its launch lock lives under ~/.local, mounted
+    # read-only above, so that one subtree is writable. Its versioned binaries
+    # (~/.local/share/claude) stay read-only, the host runs them: no
+    # self-update inside (DISABLE_AUTOUPDATER below), update on the host.
     claude_state_dir = "#{home}/.local/state/claude"
-    claude_share_dir = "#{home}/.local/share/claude"
     args.push(*rw(claude_state_dir)) if File.directory?(claude_state_dir)
-    args.push(*rw(claude_share_dir)) if File.directory?(claude_share_dir)
     args.push(*rw(codex_dir))    if File.directory?(codex_dir)
     # Kimi Code: ~/.kimi-code holds the binary plus OAuth locks, sessions and logs
     # (all written at runtime — rw), ~/.kimi holds config/credentials (rw),
@@ -1354,11 +1462,8 @@ module SandboxLib
     args.push(*rw(kimi_config_dir)) if File.directory?(kimi_config_dir)
     args.push(*rw(kimi_code_dir))   if File.directory?(kimi_code_dir)
     # ~/.agents/skills holds the user-level skills that Kimi, Codex and the other
-    # non-Claude CLIs read (herdr installs its own there). Mount rw, not ro:
-    # installing or updating a skill from inside a sandbox session writes there,
-    # and ~/.claude and ~/.codex are already rw above (EROFS otherwise).
-    agents_dir = "#{home}/.agents"
-    args.push(*rw(agents_dir)) if File.directory?(agents_dir)
+    # non-Claude CLIs read (herdr installs its own there): read-only, the host's
+    # agents run their scripts (see "Agents"). Install skills on the host.
     opencode_cfg = "#{home}/.config/opencode"
     opencode_data = "#{home}/.local/share/opencode"
     opencode_state = "#{home}/.local/state/opencode"
@@ -1507,12 +1612,11 @@ module SandboxLib
     bun_dir = "#{home}/.bun"
     args.push(*ro(bun_dir)) if File.directory?(bun_dir)
 
-    # WakaTime: ~/.wakatime.cfg holds the api key (ro), ~/.wakatime holds the
-    # bundled cli + offline-heartbeat db + internal cfg (rw — the cli writes here).
+    # WakaTime: ~/.wakatime.cfg holds the api key (ro), ~/.wakatime the cli the
+    # host's editors run: read-only, its offline queue and state writable (see
+    # WAKATIME_STATE).
     wakatime_cfg = "#{home}/.wakatime.cfg"
-    wakatime_dir = "#{home}/.wakatime"
     args.push(*ro(wakatime_cfg)) if File.exist?(wakatime_cfg)
-    args.push(*rw(wakatime_dir)) if File.directory?(wakatime_dir)
 
     # Some host tools are symlinks back into the llm-tools repo, and they must still
     # resolve inside the sandbox: ~/.claude/statusline.rb, which Claude Code runs
@@ -1658,6 +1762,11 @@ module SandboxLib
       args.push("--tmpfs", keyring_files(home))
     end
 
+    # The agents' code read-only and their config private, last word too: see
+    # "Agents".
+    protect_agent_code!(args, home)
+    bind_agent_config!(args, home, project_dir, private_dir)
+
     # A private network: loopback only. The way out is the proxy sandbox-agent
     # runs on the host — see sandbox-network.rb.
     args.push("--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", project_dir)
@@ -1689,6 +1798,8 @@ module SandboxLib
               "--setenv", "LANG", lang,
               *(ENV["EDITOR"] ? ["--setenv", "EDITOR", ENV["EDITOR"]] : []),
               *(!git_rw ? ["--setenv", "GIT_OPTIONAL_LOCKS", "0"] : []),
+              # Claude's binaries are read-only here: see "Agents".
+              "--setenv", "DISABLE_AUTOUPDATER", "1",
               # gc and maintenance write at the root of .git, read-only here.
               "--setenv", "GIT_CONFIG_COUNT", "2",
               "--setenv", "GIT_CONFIG_KEY_0", "gc.auto", "--setenv", "GIT_CONFIG_VALUE_0", "0",
