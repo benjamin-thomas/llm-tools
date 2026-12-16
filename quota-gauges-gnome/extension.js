@@ -8,12 +8,12 @@
 // time. STYLE switches to the other layout. A click opens one card per
 // subscription with both shares spelled out and when the window resets.
 //
-// Claude's card also has a small bar for its 5h window, in the menu only: the
-// top bar stays one bar per subscription. That window opens on the first
-// message, so it has no pace to keep and its colour goes by how full it is
+// A card can also carry small lines for caps, in the menu only: the top bar
+// stays one bar per subscription. Claude's 5h window; Go's 5h window and its
+// week, which only cap how fast its month is spent. A cap has no pace to keep
+// (the 5h opens on the first message), so its colour goes by how full it is
 // alone (grey until it starts to matter). A faint mark still shows where an
-// even pace through the 5h would be: a fill past it is a session spending too
-// fast.
+// even pace through it would be: a fill past it is spending too fast.
 //
 // The reading and its wording come from Python: this runs the installed
 // `quota-gauges --json` once a minute and lays it out. It never touches the
@@ -30,13 +30,20 @@ const PopupMenu = imports.ui.popupMenu;
 // The copy `quota-gauges install` puts out of reach of sandboxed agents.
 const COMMAND = [GLib.build_filenamev([GLib.get_home_dir(), '.local', 'lib', 'quota-gauges', 'quota-gauges']), '--json'];
 const INTERVAL_SECONDS = 60;
-// [key, initial, name, span, brand colour, show the amount left, 5h key].
+// [key, initial, name, span, brand colour, show the amount left,
+//  [[cap label, cap key], ...]].
 // The brand colour says whose gauge it is. Codex goes by O (OpenAI): C is
 // Claude's, and X would read as xAI. Its Pro Lite plan has no 5h window.
+// OpenCode Go goes by G, on its month: its one budget, which the 5h (20% of
+// it) and the week (50% of it, from Monday 00:00 UTC) only cap.
+// Only the gauges quota-gauges answers with are shown: a subscription it does
+// not read (its ENABLED, in quota_gauges/cli.py) leaves no bar and no card.
 const SHOWN = [
-    ['claude-week', 'C', 'Claude', 'week', '#d97757', false, 'claude-5h'],
-    ['codex-week', 'O', 'Codex', 'week', '#c0c4cc', false, null],
-    ['mistral', 'M', 'Mistral', 'month', '#fa520f', false, null],
+    ['claude-week', 'C', 'Claude', 'week', '#d97757', false, [['5h', 'claude-5h']]],
+    ['opencode-month', 'G', 'OpenCode Go', 'month', '#fab283', false,
+        [['5h', 'opencode-5h'], ['week', 'opencode-week']]],
+    ['codex-week', 'O', 'Codex', 'week', '#c0c4cc', false, []],
+    ['mistral', 'M', 'Mistral', 'month', '#fa520f', false, []],
 ];
 // The tones quota-gauges hands out (quota_gauges/gauge.py: tone), lightened
 // to read on a dark bar. Time is plain light grey, as it judges nothing.
@@ -155,7 +162,8 @@ function paintPaced(cr, x, y, width, height, gauge) {
     cr.restore();
 }
 
-// The 5h window: its fill, and a mark where an even pace would be. Too thin
+// A cap (the 5h window, Go's week): its fill, and a mark where an even pace
+// would be. Too thin
 // for a frame, so the mark is soft grey behind the fill and a faint shade once
 // passed: a mark is there to be looked for.
 function paintFive(cr, x, y, width, height, gauge) {
@@ -193,14 +201,13 @@ function paintFiveArea(area, five) {
 }
 
 // One card in the open menu: whose and how it stands, the bar, then both
-// shares in words and when the window resets. With a 5h window, a small line
-// under it says the same of that window.
+// shares in words and when the window resets. Under it, a small line per cap
+// says the same of that window.
 const Card = GObject.registerClass(
 class Card extends PopupMenu.PopupBaseMenuItem {
-    _init(name, span, brand, withDetail, withFive) {
+    _init(name, span, brand, withDetail, caps) {
         super._init({ reactive: false, can_focus: false });
         this._gauge = null;
-        this._five = null;
         this._span = span;
         this._withDetail = withDetail;
         const box = new St.BoxLayout({ vertical: true, style_class: 'qg-card', x_expand: true });
@@ -228,27 +235,27 @@ class Card extends PopupMenu.PopupBaseMenuItem {
         [this._used, this._time, this._resets].forEach(label => foot.add_child(label));
         box.add_child(foot);
 
-        this._fiveLine = null;
-        if (withFive) {
+        this._caps = caps.map(([label]) => {
+            const cap = { gauge: null };
             const line = new St.BoxLayout({ x_expand: true, style_class: 'qg-five' });
-            line.add_child(new St.Label({ text: '5h', style_class: 'qg-five-name', y_align: Clutter.ActorAlign.CENTER }));
-            this._fiveBar = new St.DrawingArea({ style_class: 'qg-five-bar', y_align: Clutter.ActorAlign.CENTER });
-            this._fiveBar.connect('repaint', area => paintFiveArea(area, this._five));
-            line.add_child(this._fiveBar);
-            this._fiveUsed = new St.Label({ style_class: 'qg-five-text', y_align: Clutter.ActorAlign.CENTER });
-            this._fiveTime = new St.Label({ style_class: 'qg-dim qg-five-text', x_expand: true, y_align: Clutter.ActorAlign.CENTER });
-            this._fiveResets = new St.Label({ style_class: 'qg-dim qg-five-text', y_align: Clutter.ActorAlign.CENTER });
-            [this._fiveUsed, this._fiveTime, this._fiveResets].forEach(label => line.add_child(label));
+            line.add_child(new St.Label({ text: label, style_class: 'qg-five-name', y_align: Clutter.ActorAlign.CENTER }));
+            cap.bar = new St.DrawingArea({ style_class: 'qg-five-bar', y_align: Clutter.ActorAlign.CENTER });
+            cap.bar.connect('repaint', area => paintFiveArea(area, cap.gauge));
+            line.add_child(cap.bar);
+            cap.used = new St.Label({ style_class: 'qg-five-text', y_align: Clutter.ActorAlign.CENTER });
+            cap.time = new St.Label({ style_class: 'qg-dim qg-five-text', x_expand: true, y_align: Clutter.ActorAlign.CENTER });
+            cap.resets = new St.Label({ style_class: 'qg-dim qg-five-text', y_align: Clutter.ActorAlign.CENTER });
+            [cap.used, cap.time, cap.resets].forEach(text => line.add_child(text));
             box.add_child(line);
-            this._fiveLine = line;
-        }
+            return cap;
+        });
         this.add_child(box);
     }
 
-    update(gauge, five) {
+    // `caps`: one gauge (or nothing) per cap line, in order.
+    update(gauge, caps) {
         this._gauge = gauge;
-        if (this._fiveLine)
-            this._updateFive(five);
+        this._caps.forEach((cap, i) => this._updateCap(cap, caps[i]));
         const said = (gauge && gauge.phrases) || {};
         const reading = gauge && typeof gauge.used === 'number';
         const detail = this._withDetail && reading && gauge.detail ? ` · ${gauge.detail}` : '';
@@ -262,19 +269,20 @@ class Card extends PopupMenu.PopupBaseMenuItem {
         this._bar.queue_repaint();
     }
 
-    _updateFive(five) {
-        this._five = five || null;
-        const reading = five && typeof five.used === 'number';
-        const open = reading && five.resets_at;
-        const loud = open && (five.tone === 'warn' || five.tone === 'over');
+    _updateCap(cap, gauge) {
+        cap.gauge = gauge || null;
+        const reading = gauge && typeof gauge.used === 'number';
+        // No reset means a 5h window not yet opened by a first message.
+        const open = reading && gauge.resets_at;
+        const loud = open && (gauge.tone === 'warn' || gauge.tone === 'over');
         if (!reading)
-            this._fiveUsed.text = (five && five.problem) || 'no reading';
+            cap.used.text = (gauge && gauge.problem) || 'no reading';
         else
-            this._fiveUsed.text = open ? `${percent(five.used)} used` : 'no session';
-        this._fiveUsed.style = loud ? `color: ${fiveColour(five)}; font-weight: bold;` : 'color: #9a9996;';
-        this._fiveTime.text = open && typeof five.elapsed === 'number' ? ` · ${percent(five.elapsed)} gone` : '';
-        this._fiveResets.text = open ? (five.phrases && five.phrases.resets_short) || '' : '';
-        this._fiveBar.queue_repaint();
+            cap.used.text = open ? `${percent(gauge.used)} used` : 'no session';
+        cap.used.style = loud ? `color: ${fiveColour(gauge)}; font-weight: bold;` : 'color: #9a9996;';
+        cap.time.text = open && typeof gauge.elapsed === 'number' ? ` · ${percent(gauge.elapsed)} gone` : '';
+        cap.resets.text = open ? (gauge.phrases && gauge.phrases.resets_short) || '' : '';
+        cap.bar.queue_repaint();
     }
 });
 
@@ -287,13 +295,16 @@ class Indicator extends PanelMenu.Button {
 
         const strip = new St.BoxLayout({ style_class: 'panel-status-menu-box qg-strip' });
         this._bars = {};
+        this._initials = {};
         for (const [key, initial, , , brand] of SHOWN) {
-            strip.add_child(new St.Label({
+            const label = new St.Label({
                 text: initial,
                 style_class: 'qg-initial',
                 style: `color: ${brand};`,
                 y_align: Clutter.ActorAlign.CENTER,
-            }));
+            });
+            strip.add_child(label);
+            this._initials[key] = label;
             const bar = new St.DrawingArea({ style_class: 'qg-bar', y_align: Clutter.ActorAlign.CENTER });
             bar.connect('repaint', area => paintGauge(area, this._gauges[key]));
             strip.add_child(bar);
@@ -302,8 +313,8 @@ class Indicator extends PanelMenu.Button {
         this.add_child(strip);
 
         this._cards = {};
-        for (const [key, , name, span, brand, withDetail, fiveKey] of SHOWN) {
-            const card = new Card(name, span, brand, withDetail, Boolean(fiveKey));
+        for (const [key, , name, span, brand, withDetail, caps] of SHOWN) {
+            const card = new Card(name, span, brand, withDetail, caps);
             this.menu.addMenuItem(card);
             this._cards[key] = card;
         }
@@ -348,19 +359,28 @@ class Indicator extends PanelMenu.Button {
         this._gauges = {};
         for (const gauge of gauges)
             this._gauges[gauge.key] = gauge;
-        for (const [key, , , , , , fiveKey] of SHOWN) {
+        for (const [key, , , , , , caps] of SHOWN) {
+            this._setShown(key, key in this._gauges);
             this._bars[key].queue_repaint();
-            this._cards[key].update(this._gauges[key], fiveKey ? this._gauges[fiveKey] : null);
+            this._cards[key].update(this._gauges[key], caps.map(([, capKey]) => this._gauges[capKey]));
         }
         const at = GLib.DateTime.new_now_local().format('%H:%M');
         this._refreshItem.label.text = `Refresh now · updated ${at}`;
+    }
+
+    // Until the first answer, and after a failed run, every gauge stays as it
+    // was: shown at first, so a failure is never an empty panel.
+    _setShown(key, shown) {
+        this._initials[key].visible = shown;
+        this._bars[key].visible = shown;
+        this._cards[key].visible = shown;
     }
 
     _fail(message) {
         this._gauges = {};
         for (const [key] of SHOWN) {
             this._bars[key].queue_repaint();
-            this._cards[key].update({ key, used: null, tone: 'unknown', problem: message }, null);
+            this._cards[key].update({ key, used: null, tone: 'unknown', problem: message }, []);
         }
     }
 

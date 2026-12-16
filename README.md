@@ -151,12 +151,25 @@ Mistral's Vibe budget is asked of `api.mistral.ai/v1/billing/budget`, as
 Vibe's own footer does, with the API key from `$MISTRAL_API_KEY` or Vibe's
 `~/.vibe/.env`, read at run time.
 
-A GNOME Shell extension (`quota-gauges-gnome/`, GNOME 42) keeps three of the
-meters in the top bar, TopHat style: Claude's week, Codex's week (O) and
-Mistral's month, each a small bar coloured by how it stands against
-an even pace, with a white tick at that pace. A click shows a card per
-meter; Claude's has a small bar for its 5h window, grey until it is 70% full,
-with a faint mark where an even pace through the 5h would be. It runs the
+OpenCode Go's three windows (5h, week, month) are asked of opencode itself,
+`opencode api GET /api/experimental/usage/limits`, so the login stays
+opencode's. Go has one budget, the month, from the subscription date; the 5h
+window (from the first request) and the week (from Monday 00:00 UTC) only cap
+it, at 20% and 50% of it. So only the month is paced: an even weekly pace
+would spend it in two weeks.
+
+Only the subscriptions held now are read: `ENABLED` in `quota_gauges/cli.py`
+(Claude and OpenCode Go today). Codex and Mistral keep their code; list them
+there again, reinstall, and their gauges come back, in the panel too.
+
+A GNOME Shell extension (`quota-gauges-gnome/`, GNOME 42) keeps the enabled
+weekly or monthly meters in the top bar, TopHat style: Claude's week (C) and
+OpenCode Go's month (G), with Codex's week (O) and Mistral's month when
+enabled, each a small bar coloured by how it stands against an even pace, with
+a white tick at that pace. A click shows a card per meter, with a small bar
+under it for each cap: the 5h window for Claude, the 5h and the week for Go.
+A cap is grey until it is 70% full, with a faint mark where an even pace
+through it would be. It runs the
 installed `quota-gauges --json` every minute: GNOME runs it outside any
 sandbox, so never from the repo, which sandboxed agents can edit.
 `./quota-gauges install` copies the tools to `~/.local/lib/quota-gauges/` and

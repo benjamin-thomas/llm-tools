@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,13 @@ from quota_gauges.sources import (
     claude_gauges,
     codex_gauges,
     mistral_gauge,
+    opencode_gauges,
 )
 from token_recap.anthropic_usage import best_claude_limits
 from token_recap.format import fmt_span
 from token_recap.mistral_usage import read_mistral
 from token_recap.openai_usage import AUTH as CODEX_AUTH, best_codex_limits
+from token_recap.opencode_usage import read_go
 from token_recap.windows import aware_local, local_tz
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
@@ -34,15 +37,40 @@ BAR_WIDTH = 20
 _COLOURS = {"under": "34", "ok": "32", "warn": "33", "over": "31", "stale": "2", "unknown": "2"}
 
 
-def collect(now: datetime) -> list[Gauge]:
-    """Every gauge, each source failing on its own without sinking the rest."""
-    gauges = claude_gauges(best_claude_limits(CLAUDE_CREDENTIALS, now), now, problem="no reading: no session open and usage endpoint unreachable")
-    gauges += codex_gauges(
+def _claude(now: datetime) -> list[Gauge]:
+    return claude_gauges(best_claude_limits(CLAUDE_CREDENTIALS, now), now, problem="no reading: no session open and usage endpoint unreachable")
+
+
+def _codex(now: datetime) -> list[Gauge]:
+    return codex_gauges(
         best_codex_limits(CODEX_AUTH, CODEX_SESSIONS, now), now,
         problem="no reading: not logged in to Codex, or its token expired (run codex)",
     )
-    gauges.append(mistral_gauge(read_mistral(os.environ), now))
-    return gauges
+
+
+def _mistral(now: datetime) -> list[Gauge]:
+    return [mistral_gauge(read_mistral(os.environ), now)]
+
+
+def _opencode(now: datetime) -> list[Gauge]:
+    return opencode_gauges(read_go(now), now)
+
+
+# Every source this knows how to read, in the order shown.
+SOURCES: dict[str, Callable[[datetime], list[Gauge]]] = {
+    "claude": _claude,
+    "codex": _codex,
+    "mistral": _mistral,
+    "opencode": _opencode,
+}
+# The subscriptions held now: only these are read, and the panel shows only
+# what comes back. To take one back up, list it here again.
+ENABLED = ("claude", "opencode")
+
+
+def collect(now: datetime) -> list[Gauge]:
+    """Every enabled gauge, each source failing on its own without sinking the rest."""
+    return [gauge for name in ENABLED for gauge in SOURCES[name](now)]
 
 
 # How a tone reads at a glance, for the panel.
@@ -147,7 +175,7 @@ def as_json(gauges: list[Gauge], now: datetime) -> list[dict[str, Any]]:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        description="Subscription meters against an even pace: Claude, Codex, Mistral."
+        description="Subscription meters against an even pace: Claude, OpenCode Go (Codex, Mistral when enabled)."
     )
     p.add_argument(
         "command",
