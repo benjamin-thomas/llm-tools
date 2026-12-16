@@ -424,7 +424,7 @@ socket_dir = Dir.mktmpdir("sandbox-agent-", runtime_dir)
 store = SandboxLib.agent_store(home, project_dir)
 seed = SandboxLib.launch_seed(store)
 # The program asked for, before the multiplexer wraps the command.
-keep_opencode = %w[opencode opencode-free].include?(SandboxLib.harness_of(cmd))
+keep_opencode = SandboxLib.harnesses_in(cmd).intersect?(%w[opencode opencode-free])
 args = SandboxLib.build_base_args(
   project_dir,
   git_rw: git_rw,

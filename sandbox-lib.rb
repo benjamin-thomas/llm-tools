@@ -1012,7 +1012,19 @@ module SandboxLib
     File.basename(words.first.to_s)
   end
 
-  def claude_login?(command) = !OTHER_HARNESSES.include?(harness_of(command))
+  # The agents a command line names, shell strings included (agent-catalog
+  # starts opencode as `sh -c 'exec opencode …'`).
+  def harnesses_in(command)
+    names = Array(command).flat_map { |word| word.split(/[\s;&|'"()]+/) }.map { |word| File.basename(word) }
+    names & (OTHER_HARNESSES + ["claude"])
+  end
+
+  # Claude's token, unless the command runs another agent and not Claude.
+  # A command naming none (a layout script, an orchestrator) gets it.
+  def claude_login?(command)
+    named = harnesses_in(command)
+    named.empty? || named.include?("claude")
+  end
 
   # This launch's seed folder: its own, so two launches of one repository
   # never rebuild the other's (removed when the launch ends, see

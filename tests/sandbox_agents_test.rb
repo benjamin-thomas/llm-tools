@@ -537,6 +537,11 @@ class SandboxAgentsTest < Minitest::Test
     assert_equal "opencode", SandboxLib.harness_of(["env", "XDG_CONFIG_HOME=/x", "opencode", "--prompt", "go"])
     refute SandboxLib.claude_login?(["env", "A=1", "/usr/bin/opencode"])
     assert SandboxLib.claude_login?(["/repo/manage/agents", "_layout"])
+    catalog = ["env", "OPENCODE_CLI_CONFIG_CONTENT={}", "sh", "-c", "exec opencode mini --model x ${1:+--prompt \"$1\"}", "opencode", "go"]
+    refute SandboxLib.claude_login?(catalog)
+    assert_includes SandboxLib.harnesses_in(catalog), "opencode"
+    assert SandboxLib.claude_login?(["env", "A=1", "claude", "--model", "opus"])
+    assert SandboxLib.claude_login?(["bash", ".sandbox-shares/host/layout"])
   end
 
   # A worktree is believed only when its git dir sits in the main repository's
