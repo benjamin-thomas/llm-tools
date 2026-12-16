@@ -111,6 +111,15 @@ if ARGV.first == "cache-dir"
   exit
 end
 
+# `agent-home [<project-dir>]`: where that repository's agent homes live on
+# the host (see "Agent homes" in sandbox-lib.rb), for the tools that read its
+# sessions there: <it>/.claude/projects, <it>/.pi/agent/sessions...
+if ARGV.first == "agent-home"
+  abort "Usage: sandbox-agent agent-home [<project-dir>]" if ARGV.size > 2
+  puts SandboxLib.agent_store(ENV.fetch("HOME"), File.expand_path(ARGV[1] || Dir.pwd))
+  exit
+end
+
 # `promote [<worktree-dir>]`: copy a worktree's approved .sandbox-mounts up to
 # its main checkout. Defaults to cwd, like `allow`.
 if ARGV.first == "promote"
@@ -397,20 +406,28 @@ warn(git_rw ? "Starting with .git writable (history only: config, hooks and poin
 
 home = ENV.fetch("HOME")
 
-# This launch's own directory: the multiplexer's socket (see below), the
-# agents' private config copies (see "Agents" in sandbox-lib.rb). Under
+# This launch's own directory: the multiplexer's socket (see below). Under
 # $XDG_RUNTIME_DIR rather than /tmp: that is where per-user sockets belong
 # (yours alone, in memory, cleared at logout). /tmp only if it is missing.
 runtime_dir = ENV["XDG_RUNTIME_DIR"]
 runtime_dir = nil unless runtime_dir && File.directory?(runtime_dir)
 socket_dir = Dir.mktmpdir("sandbox-agent-", runtime_dir)
 
+# The repository's agent store, computed once: a .git the sandbox writes
+# during the session cannot move where its end leaves things (see "Agent
+# homes" in sandbox-lib.rb).
+store = SandboxLib.agent_store(home, project_dir)
+seed = SandboxLib.launch_seed(store)
+# The program asked for, before the multiplexer wraps the command.
+keep_opencode = %w[opencode opencode-free].include?(SandboxLib.harness_of(cmd))
 args = SandboxLib.build_base_args(
   project_dir,
   git_rw: git_rw,
   command: cmd.first,
   extra_env: flags[:setenv],
-  private_dir: socket_dir
+  claude_login: SandboxLib.claude_login?(cmd),
+  store: store,
+  seed: seed
 )
 
 begin
@@ -628,4 +645,7 @@ SandboxLib.check_invariants!(args, git_dirs: git_layout ? [git_layout[:common_di
 
 args.push("--", *cmd)
 
-exit SandboxLib.spawn_sandbox(args, cleanup_dir: socket_dir)
+exit SandboxLib.spawn_sandbox(args, cleanup_dir: socket_dir, before_cleanup: lambda {
+  SandboxLib.remove_seed!(seed)
+  SandboxLib.keep_opencode_data!(socket_dir, store) if keep_opencode
+})

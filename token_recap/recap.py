@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -45,6 +45,31 @@ from token_recap.windows import (
     local_tz,
     next_weekly_reset,
 )
+
+
+# Where sandbox-agent keeps each repository's own agent homes ("Agent homes"
+# in sandbox-lib.rb): the sessions run in sandboxes are there, not in ~/.claude.
+AGENT_HOMES = Path.home() / ".local" / "share" / "sandbox-agent" / "agents"
+
+
+def in_homes(homes: Path | None, pattern: str) -> list[Path]:
+    """The same logs in every repository's agent home, by a glob under each."""
+    return sorted(homes.glob(f"*/{pattern}")) if homes else []
+
+
+def merged(parts: Iterable[TokenBuckets]) -> TokenBuckets:
+    total = TokenBuckets()
+    for part in parts:
+        total.merge(part)
+    return total
+
+
+def merged_sections(parts: Iterable[dict[str, TokenBuckets]]) -> dict[str, TokenBuckets]:
+    total: dict[str, TokenBuckets] = {}
+    for part in parts:
+        for section, extra in part.items():
+            total.setdefault(section, TokenBuckets()).merge(extra)
+    return total
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -240,6 +265,7 @@ def recap_text(
     mistral: Callable[[], MistralBudget | str] = lambda: read_mistral(os.environ),
     hyper_balance: Callable[[str], float | None] = fetch_hyper_balance,
     codex_auth: Path = CODEX_AUTH,
+    agent_homes: Path | None = None,
 ) -> str:
     key = hyper_key(os.environ, hyper_auth)
     mistral_reading = None if offline else mistral()
@@ -263,9 +289,11 @@ def recap_text(
         MISTRAL_SECTION: _mistral_meter(mistral_reading),
     }
     plans = (
-        ("claude", "Claude Code", lambda s, e: collect_claude(claude_root, s, e)),
+        ("claude", "Claude Code", lambda s, e: merged(
+            collect_claude(root, s, e) for root in [claude_root, *in_homes(agent_homes, "home/.claude/projects")])),
         ("grok", "Grok", lambda s, e: collect_grok(grok_log, s, e)),
-        ("codex", "Codex", lambda s, e: collect_codex(codex_root, s, e)),
+        ("codex", "Codex", lambda s, e: merged(
+            collect_codex(root, s, e) for root in [codex_root, *in_homes(agent_homes, "home/.codex/sessions")])),
     )
     windows = {name: window_for(name, now, logged.get(name)) for name, _, _ in plans}
     # Free work answers to no reset either, and Ollama publishes none, so both
@@ -288,8 +316,11 @@ def recap_text(
     # so their box says once what the rows no longer repeat.
     contributors: set[str] = set()
     for harness, collected in (
-        ("pi", collect_pi(pi_root, spans)),
-        ("opencode", collect_opencode(opencode_db, spans)),
+        ("pi", merged_sections(
+            collect_pi(root, spans) for root in [pi_root, *in_homes(agent_homes, "home/.pi/agent/sessions")])),
+        ("opencode", merged_sections(
+            collect_opencode(db, spans)
+            for db in [opencode_db, *in_homes(agent_homes, "opencode-sessions/*/data/opencode/opencode.db")])),
     ):
         for section, extra in collected.items():
             buckets.setdefault(section, TokenBuckets()).merge(extra)
@@ -355,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             args.opencode_db,
             color=False if args.no_color else True,
             offline=args.offline,
+            agent_homes=AGENT_HOMES,
         ),
         end="",
     )

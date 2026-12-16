@@ -167,9 +167,9 @@ class SandboxAgentsTest < Minitest::Test
     File.write(File.join(home, ".local/share/claude/versions/1.0"), "binary")
   end
 
-  def launch(home, project, private_dir: nil)
+  def launch(home, project)
     args = nil
-    with_home(home) { capture_io { args = SandboxLib.build_base_args(project, git_rw: false, private_dir: private_dir) } }
+    with_home(home) { capture_io { args = SandboxLib.build_base_args(project, git_rw: false) } }
     args
   end
 
@@ -187,57 +187,258 @@ class SandboxAgentsTest < Minitest::Test
         %w[.claude/projects .codex/sessions .pi/agent/sessions .grok/sessions .local/state/claude/locks].each do |path|
           assert_equal "--bind", SandboxLib.effective_bind(args, File.join(home, path)), path
         end
+        assert_equal File.join(home_of(home, project), ".claude"), bind_source(args, File.join(home, ".claude"))
         # (A fake home lacks what hides some daemons: only the agents' rules here.)
         refute_match(/the host runs the agent/, SandboxLib.invariant_violations(args, home: home, uid: Process.uid).join("\n"))
       end
     end
   end
 
-  # Config the agent rewrites as it runs, but which names commands the host
-  # runs (hooks, MCP servers, the status line): each sandbox gets its own copy,
-  # taken at launch, never read back.
-  def test_agent_config_is_a_private_copy
+  def store_of(home, project) = with_home(home) { SandboxLib.agent_store(home, project) }
+  def home_of(home, project) = File.join(store_of(home, project), "home")
+  def seed_of(home, project) = File.join(store_of(home, project), "seed")
+
+  def bind_source(args, dest)
+    args.each_cons(3).select { |flag, _, d| SandboxLib::BIND_FLAGS.include?(flag) && d == dest }.last&.[](1)
+  end
+
+  # Each repository gets its own agent homes: what other projects' sessions
+  # wrote on the host (history, transcripts) is not there.
+  def test_agent_homes_are_private_to_the_repository
     Dir.mktmpdir("agents-home-") do |home|
       agent_home(home)
+      File.write(File.join(home, ".claude/projects/other-project.jsonl"), "secret")
+      File.write(File.join(home, ".claude/history.jsonl"), "secret")
       Dir.mktmpdir("agents-project-") do |project|
-        Dir.mktmpdir("agents-private-") do |private_dir|
-          args = launch(home, project, private_dir: private_dir)
-          %w[.claude/settings.json .claude.json .codex/config.toml].each do |path|
-            dest = File.join(home, path)
-            bind = args.each_cons(3).select { |flag, _, d| flag == "--bind" && d == dest }.last
-            refute_nil bind, path
-            assert bind[1].start_with?(File.join(private_dir, "")), path
-            File.write(bind[1], "changed inside")
-            refute_equal "changed inside", File.read(dest), path
-          end
+        args = launch(home, project)
+        %w[.claude .codex .pi .grok].each do |dir|
+          assert_equal File.join(home_of(home, project), dir), bind_source(args, File.join(home, dir)), dir
+        end
+        refute File.exist?(File.join(home_of(home, project), ".claude/projects/other-project.jsonl"))
+        refute File.exist?(File.join(home_of(home, project), ".claude/history.jsonl"))
+      end
+    end
+  end
+
+  def test_two_repositories_never_share_a_home
+    Dir.mktmpdir("agents-home-") do |home|
+      Dir.mktmpdir("agents-a-") do |a|
+        Dir.mktmpdir("agents-b-") do |b|
+          refute_equal store_of(home, a), store_of(home, b)
         end
       end
     end
   end
 
-  # The project the user started the sandbox on is trusted in the copy: the
-  # host never learns of a trust given inside, so it would be asked every time.
-  def test_the_claude_copy_trusts_the_project
-    Dir.mktmpdir("agents-home-") do |home|
-      agent_home(home)
+  # A .git file written inside cannot borrow another repository's homes: git
+  # must confirm the worktree (its gitdir points back).
+  def test_a_planted_git_file_keeps_the_project_s_own_key
+    Dir.mktmpdir("agents-other-") do |other|
+      system("git", "init", "-q", other, exception: true)
       Dir.mktmpdir("agents-project-") do |project|
-        Dir.mktmpdir("agents-private-") do |private_dir|
-          args = launch(home, project, private_dir: private_dir)
-          src = args.each_cons(3).select { |flag, _, d| flag == "--bind" && d == File.join(home, ".claude.json") }.last[1]
-          assert JSON.parse(File.read(src)).dig("projects", project, "hasTrustDialogAccepted")
-        end
+        File.write(File.join(project, ".git"), "gitdir: #{other}/.git\n")
+        assert_equal project, SandboxLib.agent_key(project)
       end
     end
   end
 
-  # Without a place for copies, the config is read-only rather than shared.
-  def test_without_a_private_dir_agent_config_is_read_only
+  def test_a_real_worktree_shares_its_main_checkout_s_key
+    Dir.mktmpdir("agents-repo-") do |tmp|
+      main = File.join(tmp, "main")
+      system("git", "init", "-q", main, exception: true)
+      system("git", "-C", main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x", exception: true)
+      tree = File.join(tmp, "tree")
+      system("git", "-C", main, "worktree", "add", "-q", tree, exception: true)
+      assert_equal File.realpath(main), File.realpath(SandboxLib.agent_key(tree))
+    end
+  end
+
+  # No sandbox sees the homes of the others: an empty read-only tmpfs over them.
+  def test_the_homes_store_is_hidden
     Dir.mktmpdir("agents-home-") do |home|
       agent_home(home)
       Dir.mktmpdir("agents-project-") do |project|
         args = launch(home, project)
-        assert_equal "--ro-bind", SandboxLib.effective_bind(args, File.join(home, ".claude/settings.json"))
-        assert_equal "--ro-bind", SandboxLib.effective_bind(args, File.join(home, ".codex/config.toml"))
+        assert_equal "--tmpfs", SandboxLib.effective_mount(args, SandboxLib.agent_homes_root(home))
+        assert_empty SandboxLib.invariant_violations(args, home: home, uid: Process.uid).grep(/agent homes|every repository/)
+      end
+    end
+  end
+
+  def test_exposing_the_store_or_two_repositories_is_a_violation
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        found = SandboxLib.invariant_violations(args + SandboxLib.ro(File.join(home, ".local/share")), home: home, uid: Process.uid)
+        assert(found.any? { |v| v.include?("every repository's sessions") })
+        other = File.join(SandboxLib.agent_homes_root(home), "other-1234")
+        FileUtils.mkdir_p(other)
+        found = SandboxLib.invariant_violations(args + SandboxLib.ro(other, "/tmp/x"), home: home, uid: Process.uid)
+        assert(found.any? { |v| v.include?("agent homes of 2 repositories") })
+      end
+    end
+  end
+
+  # Config comes from the host at every launch, each entry bound over the
+  # home; a change made inside stays inside, and the next launch takes the
+  # host's again.
+  def test_config_is_seeded_from_the_host_and_never_read_back
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        seeded = bind_source(args, File.join(home, ".claude/settings.json"))
+        assert seeded.start_with?(File.join(seed_of(home, project), ""))
+        assert_equal %({"theme":"dark"}), File.read(seeded)
+        assert_equal "model = \"x\"\n", File.read(bind_source(args, File.join(home, ".codex/config.toml")))
+        File.write(seeded, "changed inside")
+        assert_equal %({"theme":"dark"}), File.read(File.join(home, ".claude/settings.json"))
+        again = launch(home, project)
+        assert_equal %({"theme":"dark"}), File.read(bind_source(again, File.join(home, ".claude/settings.json")))
+      end
+    end
+  end
+
+  # pi's auth.json: its API keys, never an OAuth login, whose refresh token
+  # the host would lose.
+  def test_only_api_keys_are_copied
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".pi/agent"))
+      File.write(File.join(home, ".pi/agent/auth.json"),
+                 JSON.generate("go" => { "type" => "api_key", "key" => "k" }, "x" => { "type" => "oauth", "refresh" => "r" }))
+      FileUtils.mkdir_p(File.join(home, ".codex"))
+      File.write(File.join(home, ".codex/auth.json"), %({"auth_mode":"chatgpt"}))
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        auth = JSON.parse(File.read(bind_source(args, File.join(home, ".pi/agent/auth.json"))))
+        assert_equal ["go"], auth.keys
+        assert_nil bind_source(args, File.join(home, ".codex/auth.json"))
+        assert_empty Dir.glob(File.join(seed_of(home, project), "*/.codex/auth.json"))
+      end
+    end
+  end
+
+  # Sessions written inside survive the next launch: --resume works.
+  def test_state_written_inside_survives_a_relaunch
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        launch(home, project)
+        transcript = File.join(home_of(home, project), ".claude/projects/x/session.jsonl")
+        FileUtils.mkdir_p(File.dirname(transcript))
+        File.write(transcript, "kept")
+        launch(home, project)
+        assert_equal "kept", File.read(transcript)
+      end
+    end
+  end
+
+  # ~/.claude.json lists every project the host's Claude opened: the copy
+  # keeps its own list, with the project trusted, and the host's settings.
+  def test_claude_json_keeps_its_own_projects_and_trusts_this_one
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      File.write(File.join(home, ".claude.json"),
+                 %({"theme":"dark","projects":{"/secret":{}},"githubRepoPaths":{"x/y":["/secret"]}}))
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        copy = bind_source(args, File.join(home, ".claude.json"))
+        assert copy.start_with?(File.join(seed_of(home, project), ""))
+        config = JSON.parse(File.read(copy))
+        assert_equal "dark", config["theme"]
+        assert_equal [project], config["projects"].keys
+        assert config.dig("projects", project, "hasTrustDialogAccepted")
+        refute config.key?("githubRepoPaths")
+      end
+    end
+  end
+
+  # This repository's own entry comes along: its MCP servers, its allowed tools.
+  def test_claude_json_keeps_this_repository_s_entry
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        File.write(File.join(home, ".claude.json"),
+                   JSON.generate("projects" => { project => { "mcpServers" => { "playwright" => {} } },
+                                                 "#{project}/sub" => { "allowedTools" => ["x"] },
+                                                 "#{project}-other" => {} }))
+        args = launch(home, project)
+        config = JSON.parse(File.read(bind_source(args, File.join(home, ".claude.json"))))
+        assert_equal [project, "#{project}/sub"].sort, config["projects"].keys.sort
+        assert config.dig("projects", project, "mcpServers", "playwright")
+      end
+    end
+  end
+
+  # No credentials of the host's Claude come in (its refresh token rotates):
+  # a long-lived token does, for every sandbox that does not start another
+  # harness.
+  def test_claude_logs_in_with_the_long_lived_token_only
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      File.write(File.join(home, ".claude/.credentials.json"), %({"claudeAiOauth":{"refreshToken":"r"}}))
+      FileUtils.mkdir_p(File.join(home, ".sandbox-agent"))
+      File.write(File.join(home, ".sandbox-agent/claude-oauth-token"), "tok\n")
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        refute File.exist?(File.join(home_of(home, project), ".claude/.credentials.json"))
+        assert_includes args.each_cons(3).to_a, ["--setenv", "CLAUDE_CODE_OAUTH_TOKEN", "tok"]
+        other = nil
+        with_home(home) { capture_io { other = SandboxLib.build_base_args(project, git_rw: false, claude_login: false) } }
+        refute(other.each_cons(2).any? { |flag, name| flag == "--setenv" && name == "CLAUDE_CODE_OAUTH_TOKEN" })
+        refute SandboxLib.claude_login?("opencode")
+        assert SandboxLib.claude_login?("claude")
+      end
+    end
+  end
+
+  # The host never writes into a home: a link planted there points nowhere
+  # the host will follow.
+  def test_links_planted_in_a_home_are_never_followed
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".pi/agent"))
+      File.write(File.join(home, ".pi/agent/settings.json"), "{}")
+      File.write(File.join(home, ".claude/.credentials.json"), %({"mcpOAuth":{"x":{}}}))
+      Dir.mktmpdir("agents-victim-") do |victim|
+        File.write(File.join(victim, "bashrc"), "mine")
+        File.write(File.join(victim, "settings.json"), "mine")
+        Dir.mktmpdir("agents-project-") do |project|
+          launch(home, project)
+          own = home_of(home, project)
+          File.symlink(File.join(victim, "bashrc"), File.join(own, ".claude/.credentials.json"))
+          FileUtils.rm_rf(File.join(own, ".pi/agent"))
+          File.symlink(victim, File.join(own, ".pi/agent"))
+          launch(home, project)
+          assert_equal "mine", File.read(File.join(victim, "bashrc"))
+          assert_equal "mine", File.read(File.join(victim, "settings.json"))
+        end
+      end
+    end
+  end
+
+  # The host's other agents' data under ~/.local, sessions included, is hidden.
+  def test_other_agents_data_is_hidden
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".local/share/opencode-free"))
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        assert_equal "--tmpfs", SandboxLib.effective_mount(args, File.join(home, ".local/share/opencode-free"))
+      end
+    end
+  end
+
+  # Claude's caches (every project's MCP logs) are the repository's own.
+  def test_claude_caches_are_the_repository_s_own
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        assert_equal File.join(store_of(home, project), "cache/claude-cli-nodejs"),
+                     bind_source(args, File.join(home, ".cache/claude-cli-nodejs"))
       end
     end
   end
@@ -252,17 +453,106 @@ class SandboxAgentsTest < Minitest::Test
     end
   end
 
-  # bwrap cannot bind over a symlink, and a symlink in a writable dir can be
-  # replaced: the launch says so instead of failing.
-  def test_a_symlinked_agent_entry_is_reported
+  # A status line kept as a link: the same link in the home, made without
+  # following whatever the sandbox left there. (Its target comes in read-only.)
+  def test_a_symlinked_status_line_is_linked_again_never_followed
     Dir.mktmpdir("agents-home-") do |home|
       agent_home(home)
-      File.write(File.join(home, "statusline.rb"), "")
-      File.symlink(File.join(home, "statusline.rb"), File.join(home, ".claude/statusline.rb"))
+      target = File.join(home, "statusline.rb")
+      File.write(target, "")
+      File.symlink(target, File.join(home, ".claude/statusline.rb"))
+      Dir.mktmpdir("agents-victim-") do |victim|
+        File.write(File.join(victim, "x"), "mine")
+        Dir.mktmpdir("agents-project-") do |project|
+          err = nil
+          with_home(home) { _, err = capture_io { SandboxLib.build_base_args(project, git_rw: false) } }
+          refute_match(/is a symlink/, err)
+          link = File.join(home_of(home, project), ".claude/statusline.rb")
+          assert_equal target, File.readlink(link)
+          File.unlink(link)
+          File.symlink(File.join(victim, "x"), link)
+          launch(home, project)
+          assert_equal target, File.readlink(link)
+          assert_equal "mine", File.read(File.join(victim, "x"))
+        end
+      end
+    end
+  end
+
+  # opencode's database lives in the launch's own folder, gone at its end: it
+  # is kept in the repository's store, for the host's tools to read later.
+  def test_opencode_data_is_kept_after_the_session
+    Dir.mktmpdir("agents-session-") do |session|
+      Dir.mktmpdir("agents-store-") do |store|
+        FileUtils.mkdir_p(File.join(session, "opencode/data/opencode"))
+        File.write(File.join(session, "opencode/data/opencode/opencode.db"), "db")
+        kept = SandboxLib.keep_opencode_data!(session, store)
+        assert_equal "db", File.read(File.join(kept, "data/opencode/opencode.db"))
+        assert kept.start_with?(File.join(store, "opencode-sessions", ""))
+      end
+    end
+  end
+
+  def test_nothing_is_kept_without_opencode
+    Dir.mktmpdir("agents-session-") do |session|
+      Dir.mktmpdir("agents-store-") do |store|
+        assert_nil SandboxLib.keep_opencode_data!(session, store)
+      end
+    end
+  end
+
+  # A link the sandbox left in its opencode folder is not followed.
+  def test_a_linked_opencode_database_is_not_kept
+    Dir.mktmpdir("agents-session-") do |session|
+      Dir.mktmpdir("agents-store-") do |store|
+        FileUtils.mkdir_p(File.join(session, "opencode/data/opencode"))
+        File.write(File.join(session, "secret"), "host file")
+        File.symlink(File.join(session, "secret"), File.join(session, "opencode/data/opencode/opencode.db"))
+        assert_nil SandboxLib.keep_opencode_data!(session, store)
+      end
+    end
+  end
+
+  # Each launch builds its own seed: a second launch of the repository never
+  # empties the first one's, and a launch's own goes at its end.
+  def test_each_launch_has_its_own_seed
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
       Dir.mktmpdir("agents-project-") do |project|
-        err = nil
-        with_home(home) { _, err = capture_io { SandboxLib.build_base_args(project, git_rw: false) } }
-        assert_match(%r{\.claude/statusline\.rb is a symlink}, err)
+        first = launch(home, project)
+        second = launch(home, project)
+        a = bind_source(first, File.join(home, ".claude/settings.json"))
+        b = bind_source(second, File.join(home, ".claude/settings.json"))
+        refute_equal a, b
+        assert File.exist?(a), "the running launch's seed is kept"
+        seed = File.dirname(File.dirname(b))
+        SandboxLib.remove_seed!(seed)
+        refute File.exist?(seed)
+      end
+    end
+  end
+
+  # The harness is the program the command starts, past env and its settings.
+  def test_the_harness_is_found_past_env
+    assert_equal "opencode", SandboxLib.harness_of(["env", "XDG_CONFIG_HOME=/x", "opencode", "--prompt", "go"])
+    refute SandboxLib.claude_login?(["env", "A=1", "/usr/bin/opencode"])
+    assert SandboxLib.claude_login?(["/repo/manage/agents", "_layout"])
+  end
+
+  # A worktree is believed only when its git dir sits in the main repository's
+  # worktrees/, by real paths: a planted commondir through a link is not.
+  def test_a_planted_worktree_through_a_link_keeps_the_project_s_key
+    Dir.mktmpdir("agents-other-") do |other|
+      system("git", "init", "-q", other, exception: true)
+      Dir.mktmpdir("agents-project-") do |project|
+        fake = File.join(project, "x/worktrees/fake")
+        FileUtils.mkdir_p(fake)
+        File.write(File.join(project, ".git"), "gitdir: #{fake}\n")
+        File.write(File.join(fake, "HEAD"), "ref: refs/heads/master\n")
+        File.write(File.join(fake, "gitdir"), "#{project}/.git\n")
+        File.write(File.join(fake, "commondir"), "../../S2/..\n")
+        File.symlink(File.join(other, ".git/objects"), File.join(project, "x/S2"))
+        assert_equal project, SandboxLib.agent_key(project)
       end
     end
   end

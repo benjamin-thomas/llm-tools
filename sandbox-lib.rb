@@ -274,9 +274,11 @@ module SandboxLib
       end
     planted = File.join(common, "commondir")
     problems << "#{planted} exists: git on the host reads another directory's config" if File.exist?(planted)
+    real_common = begin File.realpath(common) rescue common end
     Dir.glob(File.join(common, "worktrees", "*", "commondir")).each do |file|
       target = File.expand_path(File.read(file).strip, File.dirname(file))
-      problems << "#{file} points at #{target}, not #{common}" unless target == common
+      real = begin File.realpath(target) rescue target end
+      problems << "#{file} points at #{target}, not #{common}" unless target == common && real == real_common
     rescue SystemCallError => e
       problems << "#{file} unreadable: #{e.message}"
     end
@@ -825,10 +827,9 @@ module SandboxLib
   # on the host the next time that agent starts there.
   #
   # AGENT_CODE is bound read-only over the writable dirs, last, so nothing
-  # undoes it (and the invariants refuse a launch that would). AGENT_CONFIG,
-  # which the agents rewrite as they run (a theme, a trust, an effort level),
-  # is a private copy per sandbox, taken at launch, never read back: a change
-  # made inside is lost, and the host's config is changed on the host.
+  # undoes it (and the invariants refuse a launch that would). The dirs
+  # themselves are the repository's own homes, never the host's: see "Agent
+  # homes" below.
   #
   # Self-update cannot work inside (the binaries are read-only): update on the
   # host. A missing entry is skipped, not created; a symlink cannot be bound
@@ -852,11 +853,6 @@ module SandboxLib
     .wakatime
   ].freeze
 
-  AGENT_CONFIG = %w[
-    .claude/settings.json .claude.json .codex/config.toml .grok/config.toml
-    .pi/agent/settings.json .omp/agent/config.yml .kimi/config.toml .vibe/config.toml
-  ].freeze
-
   # What wakatime-cli writes beside itself: its offline queue (the host sends
   # it later), its own state. Logs go to the sandbox's /tmp.
   WAKATIME_STATE = %w[offline_heartbeats.bdb ai-timestamps wakatime-internal.cfg wakatime-internal-ai-parsing.json].freeze
@@ -864,7 +860,11 @@ module SandboxLib
   def agent_code_paths(home) = AGENT_CODE.map { |entry| File.join(home, entry) }
 
   # Entries a sandbox could replace, the host then running the replacement.
-  def agent_symlinks(home) = agent_code_paths(home).select { |path| File.symlink?(path) }
+  # Inside an agent home, a link is the home's own copy (see "Agent homes").
+  def agent_symlinks(home)
+    homes = AGENT_HOMES.map { |dir| File.join(home, dir, "") }
+    agent_code_paths(home).select { |path| File.symlink?(path) && homes.none? { |h| path.start_with?(h) } }
+  end
 
   # Binds each existing AGENT_CODE entry read-only, and its writable state
   # back where one lives inside it.
@@ -884,34 +884,266 @@ module SandboxLib
     end
   end
 
-  # Each AGENT_CONFIG file: a private copy under `private_dir` when there is
-  # one, else read-only. The project the sandbox runs on is trusted in Claude's
-  # copy: a trust given inside never reaches the host, so it would be asked at
-  # every launch.
-  def bind_agent_config!(args, home, project_dir, private_dir)
-    AGENT_CONFIG.each do |entry|
-      path = File.join(home, entry)
-      next unless File.file?(path)
+  # --- Agent homes ------------------------------------------------------------
+  #
+  # The agents' dirs hold every session they ever ran: transcripts, prompts,
+  # history, of every project. Shared, any sandbox reads what the others did
+  # (a benchmark run reads the review of its rivals, a worker reads another
+  # client's code). So no sandbox ever sees the host's: each repository gets
+  # its own home for each agent, persistent (--resume works), out of every
+  # other sandbox's sight, bound at the agent's usual path.
+  #
+  # The key is the repository (agent_key): a worktree git confirms belongs to
+  # a main checkout shares its homes, so an orchestrator and its workers see
+  # each other's sessions, as they did; two repositories never do.
+  #
+  # A repository's store holds two trees. home/ is the sandbox's: it writes
+  # there as it likes, and the host never writes into it (a link planted
+  # there would send the host's write anywhere). seed/ is the host's: at
+  # every launch it takes the host's config (AGENT_SEED) and a few generated
+  # files, and each entry is bound over home/ on its own, so a sandbox can
+  # change what one holds, never what it is. A copy, never read back: a change
+  # made inside is lost at the next launch. The host's agent code (AGENT_CODE)
+  # comes in read-only on top.
+  #
+  # Credentials: only those that never rotate are copied (API keys). A refresh
+  # token is single use: a copy refreshing it logs the host out. Claude logs
+  # in with a long-lived token (`claude setup-token`) kept in
+  # CLAUDE_OAUTH_TOKEN_FILE, given to every sandbox that does not start another
+  # harness. Every other login (MCP servers, Codex by ChatGPT, grok, kimi) is
+  # done once inside, per repository, and stays in its home.
+  AGENT_HOMES = %w[.claude .codex .pi .grok .omp .prime .vibe .kimi .kimi-code .config/kimi].freeze
 
-      unless private_dir
-        args.push(*ro(path))
-        next
+  AGENT_SEED = %w[
+    .claude/settings.json .claude/keybindings.json .claude/memory .claude/rm-guard .claude/cc-plugin-buddy
+    .codex/config.toml .codex/installation_id .codex/version.json
+    .pi/agent/models.json .pi/agent/models-store.json .pi/agent/settings.json .pi/agent/keybindings.json
+    .grok/config.toml .grok/agent_id
+    .omp/agent/config.yml .omp/agent/models.yml .omp/install-id
+    .prime/agent/models.json .prime/agent/settings.json .prime/agent/keybindings.json
+    .vibe/config.toml .vibe/.env
+    .kimi/config.toml .kimi/device_id
+    .config/kimi/agents
+  ].freeze
+
+  # pi's and prime's auth.json: their API keys, never an OAuth login.
+  API_KEY_AUTH = %w[.pi/agent/auth.json .prime/agent/auth.json].freeze
+
+  # The harnesses that are not Claude: a sandbox starting one of them gets no
+  # Claude login (a benchmark of another model has no use for it).
+  OTHER_HARNESSES = %w[opencode opencode-free pi codex grok kimi vibe omp prime-agent].freeze
+
+  # Other agents' data under the read-only ~/.local, hidden: sessions too.
+  AGENT_DATA = %w[
+    .local/share/opencode-free .local/share/crush .local/share/junie .local/share/devin .local/state/codex
+  ].freeze
+
+  # What Claude Code keeps in ~/.cache, every project's MCP logs among it: the
+  # repository's own, like its homes.
+  AGENT_CACHES = %w[.cache/claude .cache/claude-cli-nodejs].freeze
+
+  def agent_homes_root(home) = File.join(sandbox_data_dir(home), "agents")
+
+  # The repository a project belongs to: its main checkout for a worktree git
+  # confirms (the worktree's gitdir points back at it), else the project
+  # itself. A .git file a sandbox wrote cannot borrow another repository.
+  #
+  # The checks hold against a sandbox that wrote the project's .git and
+  # anything else inside the project: the worktree's own git dir must be in
+  # the main repository's worktrees/, by real paths, outside the project, and
+  # name the project back.
+  def agent_key(project_dir)
+    git = File.join(project_dir, ".git")
+    return project_dir unless File.file?(git)
+
+    layout = git_layout(project_dir) or return project_dir
+    git_dir, common = File.realpath(layout[:git_dir]), File.realpath(layout[:common_dir])
+    return project_dir unless File.dirname(git_dir) == File.join(common, "worktrees")
+    return project_dir if common.start_with?(File.join(File.realpath(project_dir), ""))
+    return project_dir unless File.realpath(File.read(File.join(git_dir, "gitdir")).strip) == File.realpath(git)
+
+    File.basename(common) == ".git" ? File.dirname(common) : common
+  rescue SystemCallError
+    project_dir
+  end
+
+  # One folder per repository: its path, readable, and a digest that keeps two
+  # paths flattening alike apart.
+  def agent_store(home, project_dir)
+    key = agent_key(project_dir)
+    name = "#{key.delete_prefix("/").tr("/", "-")}-#{Digest::SHA256.hexdigest(key)[0, 8]}"
+    File.join(agent_homes_root(home), name)
+  end
+
+  def claude_oauth_token_file(home) = File.join(own_state_paths(home).first, "claude-oauth-token")
+
+  # The long-lived token the sandboxes' Claude logs in with, or nil.
+  def claude_oauth_token(home)
+    token = File.read(claude_oauth_token_file(home)).strip
+    token.empty? ? nil : token
+  rescue SystemCallError
+    nil
+  end
+
+  # The program a command line starts, past `env` and its VAR=value words.
+  def harness_of(command)
+    words = Array(command).drop_while { |word| File.basename(word) == "env" || word.match?(/\A\w+=/) }
+    File.basename(words.first.to_s)
+  end
+
+  def claude_login?(command) = !OTHER_HARNESSES.include?(harness_of(command))
+
+  # This launch's seed folder: its own, so two launches of one repository
+  # never rebuild the other's (removed when the launch ends, see
+  # remove_seed!; a crashed launch's, at a later one).
+  def launch_seed(store) = File.join(store, "seed", "#{Process.pid}-#{Time.now.strftime("%Y%m%dT%H%M%S%N")}")
+
+  def remove_seed!(seed)
+    FileUtils.rm_rf(seed) if seed.include?("/seed/")
+  end
+
+  # Seeds of launches whose sandbox-agent is gone.
+  def remove_stale_seeds!(store)
+    Dir.glob(File.join(store, "seed", "*")).each do |dir|
+      pid = File.basename(dir).to_i
+      alive = pid.positive? && begin
+        Process.kill(0, pid)
+        true
+      rescue Errno::ESRCH
+        false
+      rescue Errno::EPERM
+        true
       end
-      copy = File.join(private_dir, "agent-config", entry.delete_prefix(".").tr("/", "-"))
-      FileUtils.mkdir_p(File.dirname(copy), mode: 0o700)
-      content = File.read(path)
-      content = trust_project(content, project_dir) if entry == ".claude.json"
-      File.write(copy, content, perm: 0o600)
-      args.push(*rw(copy, path))
+      FileUtils.rm_rf(dir) unless alive
     end
   end
 
-  def trust_project(claude_json, project_dir)
-    config = JSON.parse(claude_json)
-    ((config["projects"] ||= {})[project_dir] ||= {})["hasTrustDialogAccepted"] = true
-    JSON.generate(config)
-  rescue JSON::ParserError
-    claude_json
+  # The repository's home of each agent the host has, bound at the agent's
+  # path, then each seed entry over it, from this launch's seed folder.
+  def bind_agent_homes!(args, home, project_dir, store, seed)
+    homes = File.join(store, "home")
+    remove_stale_seeds!(store)
+    AGENT_HOMES.each do |dir|
+      next unless File.directory?(File.join(home, dir))
+
+      FileUtils.mkdir_p(File.join(homes, dir), mode: 0o700)
+      args.push(*rw(File.join(homes, dir), File.join(home, dir)))
+    end
+    unplant_links!(homes)
+    write_seed!(home, seed, project_dir).each { |entry| args.push(*rw(File.join(seed, entry), File.join(home, entry))) }
+    link_seeds!(home, store)
+  end
+
+  # A link the sandbox left where a seed entry is bound (bwrap would fail on
+  # it): removed, never followed. Only straight under an agent's dir, which
+  # the sandbox cannot move: deeper, a parent could be a link itself.
+  def unplant_links!(homes)
+    AGENT_SEED.each do |entry|
+      top = AGENT_HOMES.find { |dir| entry.start_with?("#{dir}/") } or next
+      first = File.join(homes, top, entry.delete_prefix("#{top}/").split("/").first)
+      File.unlink(first) if File.symlink?(first)
+    rescue SystemCallError => e
+      warn "#{first}: #{e.message}"
+    end
+  end
+
+  # The repository's own Claude caches, over the sandboxes' shared ~/.cache:
+  # after it, or it would win.
+  def bind_agent_caches!(args, home, store)
+    AGENT_CACHES.each do |dir|
+      own = File.join(store, "cache", File.basename(dir))
+      FileUtils.mkdir_p(own, mode: 0o700)
+      args.push(*rw(own, File.join(home, dir)))
+    end
+  end
+
+  # Builds a seed folder from the host. Returns the entries it holds, for
+  # binding. A seed folder is never bound whole, so its tree is the host's
+  # alone.
+  def write_seed!(home, seed, project_dir)
+    entries = []
+    AGENT_SEED.each do |entry|
+      source = File.join(home, entry)
+      next unless File.exist?(source) && !File.symlink?(source)
+      next unless File.directory?(File.join(home, entry.split("/").first))
+
+      dest = File.join(seed, entry)
+      FileUtils.mkdir_p(File.dirname(dest))
+      FileUtils.copy_entry(source, dest, true)
+      entries << entry
+    end
+    API_KEY_AUTH.each do |entry|
+      keys = api_keys(File.join(home, entry)) or next
+      replace_file(File.join(seed, entry), JSON.generate(keys))
+      entries << entry
+    end
+    if File.directory?(File.join(home, ".claude"))
+      claude_json = File.join(seed, ".claude.json")
+      replace_file(claude_json, claude_json_for(home, project_dir))
+      entries << ".claude.json"
+    end
+    entries
+  end
+
+  # The API keys of a pi-style auth.json (provider => {type, key}), or nil.
+  def api_keys(path)
+    return nil if File.symlink?(path) || !File.file?(path)
+
+    JSON.parse(File.read(path)).select { |_, auth| auth.is_a?(Hash) && auth["type"] == "api_key" }
+  rescue JSON::ParserError, SystemCallError
+    nil
+  end
+
+  # The host's ~/.claude.json without the projects it lists (every one the host
+  # opened), bar this repository's own (their MCP servers, allowed tools),
+  # with this project trusted: a trust given inside never reaches the host, so
+  # it would be asked at every launch. What Claude writes there inside lasts
+  # for the launch: set it on the host to keep it.
+  def claude_json_for(home, project_dir)
+    host = begin
+      JSON.parse(File.read(File.join(home, ".claude.json")))
+    rescue SystemCallError, JSON::ParserError
+      {}
+    end
+    host = {} unless host.is_a?(Hash)
+    roots = [project_dir, agent_key(project_dir)].uniq
+    projects = (host["projects"].is_a?(Hash) ? host["projects"] : {})
+               .select { |dir, entry| entry.is_a?(Hash) && roots.any? { |r| dir == r || dir.start_with?(File.join(r, "")) } }
+    projects[project_dir] = (projects[project_dir] || {}).merge("hasTrustDialogAccepted" => true)
+    config = host.reject { |key, _| %w[projects githubRepoPaths].include?(key) }
+    JSON.generate(config.merge("projects" => projects))
+  end
+
+  # A new file put in place at once: a sandbox still running keeps the one it
+  # has bound, and none ever reads a half-written one.
+  def replace_file(path, content)
+    FileUtils.mkdir_p(File.dirname(path))
+    tmp = "#{path}.#{Process.pid}.tmp"
+    File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |f| f.write(content) }
+    File.rename(tmp, path)
+  end
+
+  # Links the host has among the seed entries (a status line kept in a repo):
+  # the same link, made in the home, where the sandbox may replace it. Made
+  # only straight under an agent's dir, which the sandbox cannot move, and
+  # never following what is there.
+  def link_seeds!(home, store)
+    (AGENT_SEED + [".claude/statusline.rb"]).uniq.each do |entry|
+      source = File.join(home, entry)
+      next unless File.symlink?(source) && entry.count("/") == 1
+
+      link = File.join(store, "home", entry)
+      next unless File.directory?(File.dirname(link)) && !File.symlink?(File.dirname(link))
+
+      begin
+        File.unlink(link)
+      rescue Errno::ENOENT
+        nil
+      end
+      File.symlink(File.readlink(source), link)
+    rescue SystemCallError => e
+      warn "#{entry}: not linked in this sandbox (#{e.message})"
+    end
   end
 
   # --- ~/.cache ----------------------------------------------------------------
@@ -1267,6 +1499,60 @@ module SandboxLib
       flag = effective_mount(args, dir)
       violations << "#{dir} is writable: the host runs code from it" if writable_flags.include?(flag)
     end
+    # See "Agent homes": no sandbox sees the store of every repository, nor
+    # more than one repository's.
+    root = agent_homes_root(home)
+    flag = effective_mount(args, root)
+    violations << "#{root} is reachable (#{flag}): every repository's sessions" if flag && flag != "--tmpfs"
+    stores = args.each_cons(2).filter_map do |arg, src|
+      src.delete_prefix(File.join(root, "")).split("/").first if BIND_FLAGS.include?(arg) && src.start_with?(File.join(root, ""))
+    end.uniq
+    violations << "binds the agent homes of #{stores.size} repositories: #{stores.join(", ")}" if stores.size > 1
+    # By where it lands, whatever its source (a copy: line, a .sandbox-mounts
+    # line): an agent's dir is a home from the store, its data under ~/.local
+    # hidden, Claude's caches the store's.
+    last_mount = lambda do |path|
+      found = nil
+      args.each_with_index do |arg, i|
+        next unless BIND_FLAGS.include?(arg) || arg == "--tmpfs"
+
+        dest = arg == "--tmpfs" ? args[i + 1] : args[i + 2]
+        found = [arg, arg == "--tmpfs" ? nil : args[i + 1]] if path == dest || path.start_with?(File.join(dest, ""))
+      end
+      found
+    end
+    from_store = ->(mount) { mount && mount[1].to_s.start_with?(File.join(root, "")) }
+    (AGENT_HOMES.map { |dir| File.join(home, dir) }.select { |dir| File.directory?(dir) } +
+     [File.join(home, ".claude.json")].select { |file| File.exist?(file) } +
+     AGENT_CACHES.map { |dir| File.join(home, dir) }).each do |path|
+      mount = last_mount.(path)
+      next if mount.nil? || mount[0] == "--tmpfs" || from_store.(mount)
+
+      violations << "#{path} is not this repository's own (#{mount.join(" ")}): see \"Agent homes\""
+    end
+    AGENT_DATA.map { |entry| File.join(home, entry) }.select { |dir| File.directory?(dir) }.each do |dir|
+      mount = last_mount.(dir)
+      next if mount.nil? || mount[0] == "--tmpfs"
+
+      violations << "#{dir} is reachable (#{mount.join(" ")}): other agents' sessions"
+    end
+    # See "Agent homes": the host's never come through, bar their code
+    # read-only (AGENT_CODE).
+    host_homes = AGENT_HOMES.map { |dir| File.join(home, dir) } + [File.join(home, ".claude.json")]
+    code = agent_code_paths(home)
+    args.each_with_index do |arg, i|
+      next unless BIND_FLAGS.include?(arg)
+
+      src = args[i + 1]
+      next if arg == "--ro-bind" && code.any? { |c| src == c || src.start_with?(File.join(c, "")) }
+
+      real = begin File.realpath(src) rescue src end
+      host_homes.each do |h|
+        next unless [src, real].any? { |path| exposes?(path, h) }
+
+        violations << "#{arg} #{src}: #{h} is the host's: its sessions are every project's"
+      end
+    end
     # See "Agents" (the state wakatime-cli writes beside itself apart).
     agent_code_paths(home).each do |path|
       next unless File.exist?(path) && !File.symlink?(path)
@@ -1335,9 +1621,13 @@ module SandboxLib
   #          used to resolve a symlinked launcher's target (a CLI whose binary
   #          lives beside the state it writes), so nil is fine.
   #
-  # private_dir  a directory of this launch's own, removed after it, for the
-  #          agents' private config copies (see "Agents"); nil binds it read-only.
-  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], private_dir: nil)
+  # claude_login  give the sandbox Claude's long-lived token (see "Agent homes").
+  #
+  # store  the repository's agent store (agent_store), computed once by the
+  #        caller so the launch and its end agree; computed here when nil.
+  # seed   this launch's seed folder (launch_seed), for the caller to remove
+  #        at its end (remove_seed!); a new one when nil.
+  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], claude_login: true, store: nil, seed: nil)
     # Before anything else: no sandbox may start while the host X server would
     # admit it.
     SandboxX11.close_host_display!
@@ -1425,11 +1715,11 @@ module SandboxLib
     # Agent config/data directories
     local_dir = "#{home}/.local"
     claude_dir = "#{home}/.claude"
-    claude_json = "#{home}/.claude.json"
-    codex_dir   = "#{home}/.codex"
     args.push(*ro(local_dir))    if File.directory?(local_dir)
-    args.push(*rw(claude_dir))   if File.directory?(claude_dir)
-    # ~/.claude.json: a private copy, see bind_agent_config!.
+    # Every agent's home, ~/.claude.json too: the repository's own, never the
+    # host's. See "Agent homes".
+    store ||= agent_store(home, project_dir)
+    bind_agent_homes!(args, home, project_dir, store, seed || launch_seed(store))
     # ~/.claude comes through rw, symlinks and all, so a statusline.rb linked out
     # to a repo dangles in every other project's sandbox. Mount the target ro --
     # the host runs this file on a timer, outside the sandbox. Skipped when it is
@@ -1451,16 +1741,9 @@ module SandboxLib
     # self-update inside (DISABLE_AUTOUPDATER below), update on the host.
     claude_state_dir = "#{home}/.local/state/claude"
     args.push(*rw(claude_state_dir)) if File.directory?(claude_state_dir)
-    args.push(*rw(codex_dir))    if File.directory?(codex_dir)
-    # Kimi Code: ~/.kimi-code holds the binary plus OAuth locks, sessions and logs
-    # (all written at runtime — rw), ~/.kimi holds config/credentials (rw),
-    # ~/.config/kimi holds user agents (rw).
-    kimi_dir        = "#{home}/.kimi"
-    kimi_config_dir = "#{home}/.config/kimi"
+    # Kimi Code: ~/.kimi-code holds the binary plus OAuth locks, sessions and
+    # logs, ~/.kimi config/credentials, ~/.config/kimi user agents: all homes.
     kimi_code_dir   = "#{home}/.kimi-code"
-    args.push(*rw(kimi_dir))        if File.directory?(kimi_dir)
-    args.push(*rw(kimi_config_dir)) if File.directory?(kimi_config_dir)
-    args.push(*rw(kimi_code_dir))   if File.directory?(kimi_code_dir)
     # ~/.agents/skills holds the user-level skills that Kimi, Codex and the other
     # non-Claude CLIs read (herdr installs its own there): read-only, the host's
     # agents run their scripts (see "Agents"). Install skills on the host.
@@ -1493,12 +1776,10 @@ module SandboxLib
     args.push("--tmpfs", opencode_state) if File.directory?(opencode_state)
     # pi: ~/.pi holds config/auth plus runtime state (sessions, logs), all written
     # at runtime — mount rw. pi is yolo by default.
-    pi_dir = "#{home}/.pi"
-    args.push(*rw(pi_dir)) if File.directory?(pi_dir)
+    # (A home, see "Agent homes".)
     # Oh My Pi: ~/.omp holds config/auth plus runtime-written sessions, logs,
     # caches, extracted native addons, and daemon/browser state.
-    omp_dir = "#{home}/.omp"
-    args.push(*rw(omp_dir)) if File.directory?(omp_dir)
+    # (A home, see "Agent homes".)
 
     # Prime Agent — a pi fork, so the same shape one directory over. ~/.prime/agent
     # is the config dir (auth.json, models.json, settings.json, keybindings.json)
@@ -1508,8 +1789,7 @@ module SandboxLib
     # (the daemon ownership registry), so bind the whole tree rw rather than just
     # the agent dir. PRIME_AGENT_CODING_AGENT_DIR relocates the agent dir; honour it
     # like ASDF_DATA_DIR is honoured, and pass it through below.
-    prime_dir = "#{home}/.prime"
-    args.push(*rw(prime_dir)) if File.directory?(prime_dir)
+    prime_dir = "#{home}/.prime" # a home, see "Agent homes"
     prime_agent_dir = ENV["PRIME_AGENT_CODING_AGENT_DIR"]&.then { |d| File.expand_path(d) }
     args.push(*rw(prime_agent_dir)) if prime_agent_dir && File.directory?(prime_agent_dir)
     # Note what is deliberately NOT reachable here: prime-agent's daemon socket is
@@ -1549,8 +1829,7 @@ module SandboxLib
     # plus lock files, sessions, logs and worktrees.db written at runtime.
     # Mount rw. Its bin/ goes on PATH below so `grok` resolves even when the
     # ~/.local/bin symlink is absent.
-    grok_dir = "#{home}/.grok"
-    args.push(*rw(grok_dir)) if File.directory?(grok_dir)
+    grok_dir = "#{home}/.grok" # a home, see "Agent homes"
 
     # vibe (Mistral): config.toml, history, logs, sessions and caches all live
     # under ~/.vibe, written at runtime — rw. The binary is a uv tool under
@@ -1558,8 +1837,7 @@ module SandboxLib
     # ~/.vibe/.env before the OS keyring, which is out of reach here by design:
     # keep the key in .env, read at every vibe start, so a vibe opened later in
     # another pane finds it too.
-    vibe_dir = "#{home}/.vibe"
-    args.push(*rw(vibe_dir)) if File.directory?(vibe_dir)
+    # (A home, see "Agent homes".)
 
     # No Electron IDE (VS Code, Devin, Windsurf/codeium): their dirs hold the
     # extensions, tasks and settings the host's IDE runs, so they are never
@@ -1640,6 +1918,7 @@ module SandboxLib
       FileUtils.mkdir_p(data)
       args.push(*rw(data))
     end
+    bind_agent_caches!(args, home, store)
     # Their mount points, made in the sandboxes' cache where bwrap finds them.
     host_code_caches(home).each do |dir|
       FileUtils.mkdir_p(File.join(own_cache, dir.delete_prefix(File.join(cache_dir, ""))))
@@ -1649,6 +1928,15 @@ module SandboxLib
     # own at their host paths): an empty read-only tmpfs over the store.
     FileUtils.mkdir_p(copy_store(home))
     args.push("--tmpfs", copy_store(home), "--remount-ro", copy_store(home))
+    # Every repository's agent homes, likewise: a sandbox gets its own at the
+    # agents' paths (see "Agent homes").
+    FileUtils.mkdir_p(agent_homes_root(home))
+    args.push("--tmpfs", agent_homes_root(home), "--remount-ro", agent_homes_root(home))
+    # Other agents' data under ~/.local, their sessions among it: see AGENT_DATA.
+    AGENT_DATA.each do |entry|
+      path = File.join(home, entry)
+      args.push("--tmpfs", path) if File.directory?(path)
+    end
     default_copies(home).each do |path|
       next unless File.directory?(path)
 
@@ -1765,7 +2053,6 @@ module SandboxLib
     # The agents' code read-only and their config private, last word too: see
     # "Agents".
     protect_agent_code!(args, home)
-    bind_agent_config!(args, home, project_dir, private_dir)
 
     # A private network: loopback only. The way out is the proxy sandbox-agent
     # runs on the host — see sandbox-network.rb.
@@ -1800,6 +2087,8 @@ module SandboxLib
               *(!git_rw ? ["--setenv", "GIT_OPTIONAL_LOCKS", "0"] : []),
               # Claude's binaries are read-only here: see "Agents".
               "--setenv", "DISABLE_AUTOUPDATER", "1",
+              # Claude's login, never the host's refresh token: see "Agent homes".
+              *(claude_login && claude_oauth_token(home)&.then { |token| ["--setenv", "CLAUDE_CODE_OAUTH_TOKEN", token] } || []),
               # gc and maintenance write at the root of .git, read-only here.
               "--setenv", "GIT_CONFIG_COUNT", "2",
               "--setenv", "GIT_CONFIG_KEY_0", "gc.auto", "--setenv", "GIT_CONFIG_VALUE_0", "0",
@@ -1845,12 +2134,31 @@ module SandboxLib
     warn("opencode credentials not seeded: #{e.message}")
   end
 
+  # Moves a session's opencode data (seed_opencode_data) into the repository's
+  # store before its folder goes: the host's tools read its sessions later
+  # (pfm-bakeoff's collect). Returns where it went, or nil.
+  #
+  # Only the database's own files, and only regular ones: the folder was the
+  # sandbox's to write, a link there is not followed.
+  def keep_opencode_data!(dir, store)
+    source = File.join(dir, "opencode", "data", "opencode")
+    files = %w[opencode.db opencode.db-wal opencode.db-shm].map { |name| File.join(source, name) }
+                                                         .select { |path| File.file?(path) && !File.symlink?(path) }
+    return if files.empty?
+
+    dest = File.join(store, "opencode-sessions", "#{Time.now.strftime("%Y%m%dT%H%M%S")}-#{File.basename(dir)}")
+    target = File.join(dest, "data", "opencode")
+    FileUtils.mkdir_p(target, mode: 0o700)
+    files.each { |path| FileUtils.cp(path, target) }
+    dest
+  end
+
   # Run bwrap as a child instead of exec()ing it. exec() replaces this process
   # image, so no ensure hook fires and a caller's temp dir — with a live
   # multiplexer socket in it — is left behind on every launch.
   #
   # INT is ignored here: the multiplexer inside handles its own keys.
-  def spawn_sandbox(args, cleanup_dir: nil)
+  def spawn_sandbox(args, cleanup_dir: nil, before_cleanup: nil)
     status = nil
     begin
       pid = spawn("bwrap", *args)
@@ -1858,6 +2166,11 @@ module SandboxLib
       trap("TERM") { Process.kill("TERM", pid) rescue nil }
       _, status = Process.waitpid2(pid)
     ensure
+      begin
+        before_cleanup&.call
+      rescue StandardError => e
+        warn "Before removing #{cleanup_dir}: #{e.message}"
+      end
       # Only ever a directory the caller created, never a glob.
       FileUtils.remove_entry(cleanup_dir) if cleanup_dir && File.directory?(cleanup_dir)
     end

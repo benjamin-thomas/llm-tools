@@ -4,6 +4,7 @@
 require "minitest/autorun"
 require "tmpdir"
 require_relative "../sandbox-lib"
+require_relative "test_agent_homes_stub"
 
 # build_base_args revokes the host's xhost rule first; a test has no business
 # touching the host display.
@@ -248,7 +249,9 @@ class SandboxInvariantsTest < Minitest::Test
       args = SandboxLib.build_base_args(project, git_rw: false)
       %w[.vscode .config/Code .devin .config/Devin .config/devin .codeium .local/share/devin].each do |dir|
         refute SandboxLib.effective_bind(args, "#{home}/#{dir}") == "--bind", dir
-        refute_includes args, "#{home}/#{dir}", dir
+        # Hidden behind a tmpfs is fine (devin's sessions, see AGENT_DATA); bound is not.
+        path = "#{home}/#{dir}"
+        refute(args.each_cons(3).any? { |f, s, d| SandboxLib::BIND_FLAGS.include?(f) && [s, d].include?(path) }, dir)
       end
     end
   end
@@ -319,7 +322,25 @@ class SandboxInvariantsTest < Minitest::Test
 
   def test_the_sandboxes_own_cache_may_be_writable_where_the_host_s_was
     own = rw(SandboxLib.sandbox_cache_dir(@home), "#{@home}/.cache")
-    assert_empty violations(base + own + ["--tmpfs", "#{@home}/.cache/opencode"] + hide_daemons)
+    claude = SandboxLib::AGENT_CACHES.flat_map { |dir| ["--tmpfs", "#{@home}/#{dir}"] }
+    assert_empty violations(base + own + claude + ["--tmpfs", "#{@home}/.cache/opencode"] + hide_daemons)
+  end
+
+  # Claude's caches hold MCP logs: under the shared sandbox cache, every
+  # repository would read every other's.
+  def test_claude_s_caches_are_not_the_shared_sandbox_cache
+    own = rw(SandboxLib.sandbox_cache_dir(@home), "#{@home}/.cache")
+    refute_empty violations(base + own + ["--tmpfs", "#{@home}/.cache/opencode"] + hide_daemons)
+  end
+
+  # A copy: or ro: line lands on an agent's dir or on hidden agent data:
+  # refused, whatever its source.
+  def test_agent_dirs_are_refused_by_where_they_land
+    FileUtils.mkdir_p(["#{@home}/.claude", "#{@home}/.local/share/opencode-free"])
+    copy = ["--bind", "#{@home}/.local/share/sandbox-agent/copies/x/1", "#{@home}/.claude"]
+    refute_empty violations(base + copy + hide_daemons)
+    exposed = ["--ro-bind", "/elsewhere", "#{@home}/.local/share/opencode-free"]
+    refute_empty violations(base + exposed + hide_daemons)
   end
 
   # Claude Code's status line, run inside, leaves the rate limits it saw there;

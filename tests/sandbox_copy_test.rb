@@ -6,6 +6,13 @@ require "stringio"
 require "tmpdir"
 require "fileutils"
 require_relative "../sandbox-lib"
+require_relative "test_agent_homes_stub"
+
+# Under a fake HOME, `go env` leaves a telemetry process writing to
+# ~/.config/go after it exits, racing the cleanup of the temp home.
+module SandboxLib
+  def self.detect_go_paths = nil
+end
 
 # build_base_args revokes the host's xhost rule first; a test has no business
 # touching the host display.

@@ -4,6 +4,7 @@
 require "minitest/autorun"
 require "tmpdir"
 require_relative "../sandbox-lib"
+require_relative "test_agent_homes_stub"
 
 class SandboxGitTest < Minitest::Test
   include SandboxLib
