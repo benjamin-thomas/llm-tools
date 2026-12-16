@@ -337,6 +337,27 @@ module SandboxLib
 
   NETWORK_MODES = %w[internet host expose].freeze
 
+  # A GPU for the sandbox, opt-in per project: `gpu:/dev/dri/renderD128` in
+  # .sandbox-mounts. Only a render node: it draws and computes, it cannot read
+  # the screen nor drive a display (those are the card* nodes). The price: the
+  # GPU's kernel driver, a large one with a history of holes, is open to the
+  # sandbox, and GPUs have leaked one process's leftover memory to another. So
+  # never by default. Mesa finds the driver through sysfs: the device's own dir
+  # comes read-only, behind the /sys/dev/char link it is found by.
+  def bind_gpu!(args, mount)
+    node = mount[:path]
+    unless node.match?(%r{\A/dev/dri/renderD\d+\z}) && File.chardev?(node)
+      warn "Not a GPU render node, not mounted: #{mount[:line]}"
+      return
+    end
+    stat = File.stat(node)
+    link = "/sys/dev/char/#{stat.rdev_major}:#{stat.rdev_minor}"
+    device = File.realpath(File.join(link, "device"))
+    args.push("--dev-bind", node, node, "--ro-bind", device, device, "--symlink", File.readlink(link), link)
+  rescue SystemCallError => e
+    warn "GPU not mounted (#{e.message}): #{mount[:line]}"
+  end
+
   # Parse .sandbox-mounts into [{mode:, path:, target:, line:}].
   #
   # `path` is where we mount (as written, ~ expanded) and `target` is that with
@@ -2015,6 +2036,7 @@ module SandboxLib
           abort "#{e.message}\n  (from .sandbox-mounts: #{mount[:line]})"
         end
       when "path" then extra_path_dirs << path
+      when "gpu"  then bind_gpu!(args, mount)
       when *NETWORK_MODES then nil # opened by sandbox-agent, see sandbox-network.rb
       else warn "Unknown mount mode '#{mount[:mode]}' in .sandbox-mounts: #{mount[:line]}"
       end
