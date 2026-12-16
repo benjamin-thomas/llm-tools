@@ -54,7 +54,7 @@
   color: #9a9996;
 }
 
-/* Under Claude's card: its 5h window, smaller. */
+/* Under a card: its 5h window (Claude, Go) and month (Go), smaller. */
 .qg-five {
   spacing: 10px;
 }
@@ -62,6 +62,8 @@
 .qg-five-name {
   font-weight: bold;
   font-size: 0.9em;
+  /* Wide enough for "month", so its bar lines up with the 5h one. */
+  min-width: 44px;
 }
 
 .qg-five-bar {

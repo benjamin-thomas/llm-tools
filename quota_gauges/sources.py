@@ -1,7 +1,7 @@
 """Each provider's meter, turned into Gauges.
 
 The readings themselves live in token_recap (anthropic_usage, openai_usage,
-mistral_usage), which both tools share. The mapping here is pure and takes
+mistral_usage, opencode_usage), which both tools share. The mapping here is pure and takes
 whatever the fetch produced (None, or why there is none), so every source is testable offline.
 """
 
@@ -13,6 +13,7 @@ from quota_gauges.gauge import Gauge
 from token_recap.anthropic_usage import ClaudeLimits
 from token_recap.codex import CodexLimits
 from token_recap.mistral_usage import MistralBudget
+from token_recap.opencode_usage import GoLimits
 
 _FIVE_HOURS = timedelta(hours=5)
 
@@ -85,6 +86,35 @@ def mistral_gauge(reading: MistralBudget | str, now: datetime) -> Gauge:
         reading.resets,
         detail=reading.detail,
     )
+
+
+def opencode_gauges(reading: GoLimits | str, now: datetime) -> list[Gauge]:
+    """Go's 5h window, its week and its month. `reading` is the limits, or
+    why there are none. The month is the one budget; the 5h (20% of it) and
+    the week (50%) only cap how fast it goes, so they are judged by how full
+    they are: an even weekly pace would spend the month in two weeks."""
+    if isinstance(reading, str):
+        return [
+            Gauge("opencode-5h", "Go 5h", None, paced=False, problem=reading),
+            Gauge("opencode-week", "Go week", None, problem=reading),
+            Gauge("opencode-month", "Go month", None, problem=reading),
+        ]
+    used, resets = reading.five
+    five = Gauge(
+        "opencode-5h", "Go 5h", used,
+        resets - _FIVE_HOURS if resets else None, resets, paced=False,
+    )
+    week_used, week_resets = reading.week
+    month_used, month_resets = reading.month
+    week = Gauge(
+        "opencode-week", "Go week", week_used,
+        week_resets - timedelta(days=7), week_resets, paced=False,
+    )
+    month = Gauge(
+        "opencode-month", "Go month", month_used,
+        _month_before(month_resets), month_resets,
+    )
+    return [five, week, month]
 
 
 def _month_before(moment: datetime) -> datetime:
