@@ -2,6 +2,7 @@
 # Run: /usr/bin/ruby tests/agent_catalog_test.rb
 
 require "minitest/autorun"
+require "tmpdir"
 require_relative "../agent-lib"
 
 # What a host answers: the commands installed, each listing's output, the files.
@@ -102,9 +103,7 @@ class AgentCatalogTest < Minitest::Test
   end
 
   # A model without variants has a single effort, so there is nothing to pin:
-  # it is offered at "default" and started without a #variant. mini refuses a
-  # positional prompt: the line ends with --prompt, so the first prompt a
-  # caller appends as one more argument is its value.
+  # it is offered at "default" and started without a #variant.
   def test_opencode_offers_its_models_at_their_variants
     host = opencode_host(JSON.generate("data" => [
       { "id" => "zai-glm-5-3", "providerID" => "mistral", "variants" => [{ "id" => "low" }, { "id" => "high" }] },
@@ -114,12 +113,12 @@ class AgentCatalogTest < Minitest::Test
                  specs(host)
     assert_includes lines(host),
                     "opencode:mistral/zai-glm-5-3:high\t/new\tenv " \
-                    "OPENCODE_CLI_CONFIG_CONTENT\\=\\{\\\"session\\\":\\{\\\"permissions\\\":\\\"autoaccept\\\"\\}\\} " \
-                    "opencode mini --standalone --model mistral/zai-glm-5-3\\#high --prompt"
+                    "'OPENCODE_CLI_CONFIG_CONTENT={\"session\":{\"permissions\":\"autoaccept\"}}' " \
+                    "sh -c 'exec opencode mini --standalone --model mistral/zai-glm-5-3\\#high ${1:+--prompt \"$1\"}' opencode"
     assert_includes lines(host),
                     "opencode:hyper/plain:default\t/new\tenv " \
-                    "OPENCODE_CLI_CONFIG_CONTENT\\=\\{\\\"session\\\":\\{\\\"permissions\\\":\\\"autoaccept\\\"\\}\\} " \
-                    "opencode mini --standalone --model hyper/plain --prompt"
+                    "'OPENCODE_CLI_CONFIG_CONTENT={\"session\":{\"permissions\":\"autoaccept\"}}' " \
+                    "sh -c 'exec opencode mini --standalone --model hyper/plain ${1:+--prompt \"$1\"}' opencode"
   end
 
   # A provider lists models no coding agent can run: embeddings, which call no
@@ -141,6 +140,34 @@ class AgentCatalogTest < Minitest::Test
                  specs(host)
   end
 
+  # The arguments and config the line, run by a shell with any words appended,
+  # hands a stub opencode.
+  def run_opencode_line(line, *appended)
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "opencode"), "#!/bin/sh\necho \"config=$OPENCODE_CLI_CONFIG_CONTENT\"\nprintf '%s\\n' \"$@\"\n")
+      File.chmod(0o755, File.join(dir, "opencode"))
+      command = [line.split("\t", 3).last, *appended.map { |word| Shellwords.escape(word) }].join(" ")
+      out, status = Open3.capture2({ "PATH" => "#{dir}:#{ENV.fetch('PATH')}" }, "bash", "-c", command)
+      assert status.success?
+      out.lines(chomp: true)
+    end
+  end
+
+  # A caller types the line as is, then prompts the agent (miriad), or appends
+  # its first prompt as one more argument (erp-workspace): both start mini.
+  # mini takes its prompt only as --prompt's value, and a --prompt left
+  # without one makes it print its help and exit.
+  def test_opencode_starts_with_or_without_a_first_prompt
+    host = opencode_host(JSON.generate("data" => [
+      { "id" => "zai-glm-5-3", "providerID" => "mistral", "variants" => [{ "id" => "high" }] }
+    ]))
+    line = lines(host).first
+    config = 'config={"session":{"permissions":"autoaccept"}}'
+    assert_equal [config, "mini", "--standalone", "--model", "mistral/zai-glm-5-3#high"], run_opencode_line(line)
+    assert_equal [config, "mini", "--standalone", "--model", "mistral/zai-glm-5-3#high", "--prompt", "it's \"the\" brief"],
+                 run_opencode_line(line, %(it's "the" brief))
+  end
+
   def test_opencode_offers_nothing_when_its_listing_fails
     assert_empty lines(opencode_host("not json"))
   end
@@ -158,8 +185,8 @@ class AgentCatalogTest < Minitest::Test
     assert_includes lines(host),
                     "opencode-free:opencode/glm-5.3-flash-free:high\t/new\tenv " \
                     "XDG_CONFIG_HOME=#{Dir.home}/.config-free " \
-                    "OPENCODE_CLI_CONFIG_CONTENT\\=\\{\\\"session\\\":\\{\\\"permissions\\\":\\\"autoaccept\\\"\\}\\} " \
-                    "opencode mini --standalone --model opencode/glm-5.3-flash-free\\#high --prompt"
+                    "'OPENCODE_CLI_CONFIG_CONTENT={\"session\":{\"permissions\":\"autoaccept\"}}' " \
+                    "sh -c 'exec opencode mini --standalone --model opencode/glm-5.3-flash-free\\#high ${1:+--prompt \"$1\"}' opencode"
   end
 
   def pi_host(settings = nil)
@@ -213,7 +240,7 @@ class AgentCatalogTest < Minitest::Test
 
   def test_the_command_line_is_quoted_for_a_shell
     host = FakeHost.new(installed: %w[grok], outputs: { %w[grok models] => "  * grok-5[1m]\n" })
-    assert_includes lines(host).first, "-m grok-5\\[1m\\]"
+    assert_includes lines(host).first, "-m 'grok-5[1m]'"
   end
 
   def test_harnesses_come_in_a_fixed_order

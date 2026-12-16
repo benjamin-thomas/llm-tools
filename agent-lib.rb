@@ -27,11 +27,11 @@ module AgentCatalog
   #     a fresh sandbox session would run the model default, not the picked
   #     effort.
   # opencode therefore runs as `opencode mini`, whose --model takes
-  # provider/model#variant (verified on v2.1.3): the flag pins the effort. An
-  # unknown #variant falls back to the model default silently, so the variant
-  # lists here come from the model catalog. Switch this entry to the TUI when
-  # its root command grows a startup model/variant flag — until then, mini
-  # only.
+  # provider/model#variant (verified on v2.1.3, still so on v2.5.1): the flag
+  # pins the effort. An unknown #variant falls back to the model default
+  # silently, so the variant lists here come from the model catalog. Switch
+  # this entry to the TUI when its root command grows a startup model/variant
+  # flag — until then, mini only.
   HARNESSES = %w[claude codex grok opencode opencode-free pi].freeze
   SPEC = %r{\A([a-z][a-z-]*):([A-Za-z0-9][A-Za-z0-9._/\[\]-]*):([a-z]+)\z}
 
@@ -89,9 +89,15 @@ module AgentCatalog
     end
   end
 
-  # Quotes only the words a shell would change, so the line stays readable.
+  # Quotes only the words a shell would change, in single quotes when it can,
+  # so the line stays readable.
   def shell_line(words)
-    words.map { |word| word.match?(%r{\A[A-Za-z0-9_./=:@%+,-]+\z}) ? word : Shellwords.escape(word) }.join(" ")
+    words.map do |word|
+      if word.match?(%r{\A[A-Za-z0-9_./=:@%+,-]+\z}) then word
+      elsif !word.empty? && !word.include?("'") then "'#{word}'"
+      else Shellwords.escape(word)
+      end
+    end.join(" ")
   end
 
   # [[model, efforts]] the harness offers now.
@@ -125,19 +131,26 @@ module AgentCatalog
     when "opencode"
       # mini, not the TUI: only mini takes the #variant (see the header). The
       # inline CLI config auto-accepts permissions — the sandbox is the
-      # boundary, as for the other harnesses. mini refuses a positional
-      # prompt: the line ends with --prompt, whose value is the first prompt
-      # a caller appends.
-      %W[env OPENCODE_CLI_CONFIG_CONTENT={"session":{"permissions":"autoaccept"}} opencode mini --standalone
-         --model #{AgentCatalog.opencode_model(model, effort)} --prompt]
+      # boundary, as for the other harnesses.
+      %W[env OPENCODE_CLI_CONFIG_CONTENT={"session":{"permissions":"autoaccept"}}
+         sh -c #{AgentCatalog.opencode_mini(model, effort)} opencode]
     when "opencode-free"
       # The wrapper's config home, but not its OPENCODE_DB: that path is
       # read-only in a sandbox, whose own opencode data dir is the writable one.
-      # Its prompt as opencode's.
       %W[env XDG_CONFIG_HOME=#{FREE_CONFIG_HOME}
-         OPENCODE_CLI_CONFIG_CONTENT={"session":{"permissions":"autoaccept"}} opencode mini --standalone
-         --model #{AgentCatalog.opencode_model(model, effort)} --prompt]
+         OPENCODE_CLI_CONFIG_CONTENT={"session":{"permissions":"autoaccept"}}
+         sh -c #{AgentCatalog.opencode_mini(model, effort)} opencode]
     end
+  end
+
+  # The script that execs mini, its first prompt, if a caller appends one,
+  # as --prompt's value: mini takes no positional prompt, and a --prompt left
+  # without a value makes it print its help and exit. A caller may also type
+  # the line as is, then prompt the running agent (miriad's start-agent).
+  # --standalone: its private server runs in the sandbox, not on the host.
+  def opencode_mini(model, effort)
+    "exec opencode mini --standalone --model #{Shellwords.escape(AgentCatalog.opencode_model(model, effort))} " \
+      '${1:+--prompt "$1"}'
   end
 
   # Whether a listed model can run a coding agent. Providers also list models
