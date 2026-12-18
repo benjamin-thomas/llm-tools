@@ -41,6 +41,7 @@ require "json"
 require "open3"
 require "shellwords"
 
+require_relative "sandbox-vibe"
 require_relative "sandbox-x11"
 
 module SandboxLib
@@ -931,8 +932,10 @@ module SandboxLib
   # token is single use: a copy refreshing it logs the host out. Claude logs
   # in with a long-lived token (`claude setup-token`) kept in
   # CLAUDE_OAUTH_TOKEN_FILE, given to every sandbox that does not start another
-  # harness. Every other login (MCP servers, Codex by ChatGPT, grok, kimi) is
-  # done once inside, per repository, and stays in its home.
+  # harness. vibe asks the host's sign-in for a 15-minute access token each
+  # time it needs one (sandbox-vibe.rb). Every other login (MCP servers, Codex
+  # by ChatGPT, grok, kimi) is done once inside, per repository, and stays in
+  # its home.
   AGENT_HOMES = %w[.claude .codex .pi .grok .omp .prime .vibe .kimi .kimi-code .config/kimi].freeze
 
   AGENT_SEED = %w[
@@ -1053,7 +1056,7 @@ module SandboxLib
 
   # The repository's home of each agent the host has, bound at the agent's
   # path, then each seed entry over it, from this launch's seed folder.
-  def bind_agent_homes!(args, home, project_dir, store, seed)
+  def bind_agent_homes!(args, home, project_dir, store, seed, vibe: nil)
     homes = File.join(store, "home")
     remove_stale_seeds!(store)
     AGENT_HOMES.each do |dir|
@@ -1063,7 +1066,7 @@ module SandboxLib
       args.push(*rw(File.join(homes, dir), File.join(home, dir)))
     end
     unplant_links!(homes)
-    write_seed!(home, seed, project_dir).each { |entry| args.push(*rw(File.join(seed, entry), File.join(home, entry))) }
+    write_seed!(home, seed, project_dir, vibe: vibe).each { |entry| args.push(*rw(File.join(seed, entry), File.join(home, entry))) }
     link_seeds!(home, store)
   end
 
@@ -1093,7 +1096,7 @@ module SandboxLib
   # Builds a seed folder from the host. Returns the entries it holds, for
   # binding. A seed folder is never bound whole, so its tree is the host's
   # alone.
-  def write_seed!(home, seed, project_dir)
+  def write_seed!(home, seed, project_dir, vibe: nil)
     entries = []
     AGENT_SEED.each do |entry|
       source = File.join(home, entry)
@@ -1110,12 +1113,26 @@ module SandboxLib
       replace_file(File.join(seed, entry), JSON.generate(keys))
       entries << entry
     end
+    entries |= seed_vibe_config!(home, seed, vibe) if vibe && File.directory?(File.join(home, ".vibe"))
     if File.directory?(File.join(home, ".claude"))
       claude_json = File.join(seed, ".claude.json")
       replace_file(claude_json, claude_json_for(home, project_dir))
       entries << ".claude.json"
     end
     entries
+  end
+
+  # vibe's config.toml, taking its Mistral tokens from the host (see
+  # sandbox-vibe.rb). vibe: {python:, socket:}, the socket as the sandbox
+  # sees it. Without a sign-in on the host, the host's config as it is.
+  def seed_vibe_config!(home, seed, vibe)
+    source = File.join(home, ".vibe/config.toml")
+    host = File.file?(source) && !File.symlink?(source) ? File.read(source) : ""
+    config, reason = SandboxVibe.sandbox_config(vibe.fetch(:python), host, vibe.fetch(:socket))
+    return (warn("vibe has no Mistral credential in this sandbox: #{reason}") || []) unless config
+
+    replace_file(File.join(seed, ".vibe/config.toml"), config)
+    [".vibe/config.toml"]
   end
 
   # The API keys of a pi-style auth.json (provider => {type, key}), or nil.
@@ -1660,7 +1677,11 @@ module SandboxLib
   #        caller so the launch and its end agree; computed here when nil.
   # seed   this launch's seed folder (launch_seed), for the caller to remove
   #        at its end (remove_seed!); a new one when nil.
-  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], claude_login: true, store: nil, seed: nil)
+  # vibe   {python:, socket:}: vibe's Python on the host and the socket that
+  #        serves the host's tokens (SandboxVibe), for the seeded config.toml;
+  #        nil leaves vibe's config as the host has it.
+  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], claude_login: true, store: nil, seed: nil,
+                      vibe: nil)
     # Before anything else: no sandbox may start while the host X server would
     # admit it.
     SandboxX11.close_host_display!
@@ -1752,7 +1773,7 @@ module SandboxLib
     # Every agent's home, ~/.claude.json too: the repository's own, never the
     # host's. See "Agent homes".
     store ||= agent_store(home, project_dir)
-    bind_agent_homes!(args, home, project_dir, store, seed || launch_seed(store))
+    bind_agent_homes!(args, home, project_dir, store, seed || launch_seed(store), vibe: vibe)
     # ~/.claude comes through rw, symlinks and all, so a statusline.rb linked out
     # to a repo dangles in every other project's sandbox. Mount the target ro --
     # the host runs this file on a timer, outside the sandbox. Skipped when it is
@@ -1866,10 +1887,10 @@ module SandboxLib
 
     # vibe (Mistral): config.toml, history, logs, sessions and caches all live
     # under ~/.vibe, written at runtime — rw. The binary is a uv tool under
-    # ~/.local, already ro. Its API key is read from $MISTRAL_API_KEY or
-    # ~/.vibe/.env before the OS keyring, which is out of reach here by design:
-    # keep the key in .env, read at every vibe start, so a vibe opened later in
-    # another pane finds it too.
+    # ~/.local, already ro. The OS keyring, where the host's sign-in lives, is
+    # out of reach here by design: the seeded config.toml has vibe ask the
+    # host for access tokens instead (sandbox-vibe.rb), so a vibe opened later
+    # in another pane has them too.
     # (A home, see "Agent homes".)
 
     # No Electron IDE (VS Code, Devin, Windsurf/codeium): their dirs hold the

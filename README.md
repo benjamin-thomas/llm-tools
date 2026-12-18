@@ -128,7 +128,10 @@ last fetched (`~/.vibe/model_catalog_cache.json`, written at its first start),
 at each model's reasoning levels. herdr knows no vibe agent: turn on Vibe's
 own herdr plugin (`enabled_plugins = ["herdr"]` in `~/.vibe/config.toml`) and
 herdr sees its state, but `herdr agent prompt` still refuses it: type into its
-pane with `herdr pane run`.
+pane with `herdr pane run`. In `sandbox-agent`, vibe signs in through the
+host: sign in once there (`vibe`, then follow its prompt), and every sandbox's
+vibe asks the host for a 15-minute token when it needs one, never holding the
+sign-in itself (`sandbox-vibe.rb`).
 
 `agent-pick --choices <file> <role>...` picks an agent per role with fzf,
 remembers the picks in `<file>` and keeps them on Enter at the next run. It
@@ -155,10 +158,11 @@ token is never refreshed here: Codex owns that, so run Codex if it expires.
 
 Mistral's budgets are asked of `api.mistral.ai/v1/billing/budget`, as
 Vibe's own footer does, with the API key from `$MISTRAL_API_KEY` or Vibe's
-`~/.vibe/.env`, read at run time. The plan has two, both refilled on the
-subscription's day of the month: the Vibe budget, which since 2026-12-01 only
-Vibe CLI draws on, and the much smaller API budget, which every other tool
-using the key (pi, opencode) draws on. The gauge is the Vibe month; the API
+`~/.vibe/.env`, else with Vibe's sign-in (`token_recap/vibe_credential.py`,
+run with Vibe's own Python), read at run time. The plan has two, both
+refilled on the subscription's day of the month: the Vibe budget, which since
+2026-12-01 only Vibe CLI draws on, and the much smaller API budget, which
+every other tool using the key (pi, opencode) draws on. The gauge is the Vibe month; the API
 budget is a cap under it. `token-recap`'s Mistral box counts pi and opencode,
 so its meter is the API budget.
 

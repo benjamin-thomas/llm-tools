@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
+import sys
 import tempfile
 import unittest
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from quota_gauges.gauge import (
@@ -21,7 +25,15 @@ from quota_gauges.sources import claude_gauges, codex_gauges, mistral_gauges
 from quota_gauges.cli import as_json, render_line
 from token_recap.anthropic_usage import ClaudeLimits, limits_from_statusline
 from token_recap.codex import CodexLimits
-from token_recap.mistral_usage import mistral_key, parse_budget, parse_budgets, read_mistral
+from token_recap.mistral_usage import (
+    MistralBudgets,
+    mistral_key,
+    parse_budget,
+    parse_budgets,
+    read_mistral,
+    vibe_headers,
+    vibe_python,
+)
 from token_recap.windows import Window
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -323,11 +335,56 @@ class MistralSourceTest(unittest.TestCase):
             self.assertEqual(mistral_key({}, dotenv), "from-file")
             self.assertIsNone(mistral_key({}, Path(tmp) / "missing"))
 
-    def test_without_a_key_nothing_is_asked(self) -> None:
+    def test_without_a_key_or_a_sign_in_nothing_is_asked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            got = read_mistral({}, Path(tmp) / "missing")
-        self.assertIsInstance(got, str)
-        self.assertIn("no Mistral API key", str(got))
+            got = read_mistral({}, Path(tmp) / "missing", lambda: "no Mistral API key, and no vibe to sign in with")
+        self.assertEqual(got, "no Mistral API key, and no vibe to sign in with")
+
+    def test_without_a_key_the_sign_in_s_headers_are_sent(self) -> None:
+        sent: list[dict[str, str]] = []
+
+        def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+            sent.append({k.lower(): v for k, v in request.header_items()})
+            return io.BytesIO(json.dumps(MISTRAL).encode())
+
+        headers = {"Authorization": "Bearer t", "x-external-workspace-id": "w"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("urllib.request.urlopen", urlopen):
+            got = read_mistral({}, Path(tmp) / "missing", lambda: headers)
+        self.assertIsInstance(got, MistralBudgets)
+        self.assertEqual(sent[0]["authorization"], "Bearer t")
+        self.assertEqual(sent[0]["x-external-workspace-id"], "w")
+
+    def test_a_key_is_used_before_the_sign_in(self) -> None:
+        def sign_in() -> dict[str, str]:
+            raise AssertionError("the sign-in was asked")
+
+        def fetch(credential: str | dict[str, str]) -> str | dict[str, str]:
+            return credential
+
+        with mock.patch("token_recap.mistral_usage.fetch_budget", fetch):
+            self.assertEqual(read_mistral({"MISTRAL_API_KEY": "k"}, Path("/missing"), sign_in), "k")
+
+    def test_vibe_s_python_is_the_one_its_script_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python3"
+            python.write_text("")
+            python.chmod(0o755)
+            vibe = Path(tmp) / "vibe"
+            vibe.write_text(f"#!{python}\nimport vibe\n")
+            vibe.chmod(0o755)
+            self.assertEqual(vibe_python(tmp), str(python))
+            vibe.write_text("#!/bin/sh\n")
+            self.assertIsNone(vibe_python(tmp))
+            self.assertIsNone(vibe_python(str(Path(tmp) / "none")))
+
+    def test_a_failing_sign_in_says_why(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "helper.py"
+            helper.write_text("import sys\nsys.exit('no Vibe credential on the host (missing)')\n")
+            self.assertEqual(vibe_headers(sys.executable, helper), "no Vibe credential on the host (missing)")
+            helper.write_text("print('{\"Authorization\": \"Bearer t\"}')\n")
+            self.assertEqual(vibe_headers(sys.executable, helper), {"Authorization": "Bearer t"})
+            self.assertIn("no vibe", str(vibe_headers(None, helper)))
 
 
 class RenderTest(unittest.TestCase):

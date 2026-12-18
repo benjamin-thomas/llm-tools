@@ -320,6 +320,53 @@ class SandboxAgentsTest < Minitest::Test
     end
   end
 
+  # vibe's config.toml takes its Mistral tokens from the host's socket
+  # (sandbox-vibe.rb): the helper writes it from the host's.
+  def test_vibe_s_config_asks_the_host_for_its_tokens
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".vibe"))
+      File.write(File.join(home, ".vibe/config.toml"), "active_model = \"x\"\n")
+      python = File.join(home, "python3")
+      File.write(python, "#!/bin/sh\nshift 2\ncat; printf 'socket = %s\\n' \"$2\"\n")
+      File.chmod(0o755, python)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = nil
+        with_home(home) do
+          capture_io do
+            args = SandboxLib.build_base_args(project, git_rw: false, vibe: { python: python, socket: "/run/v.sock" })
+          end
+        end
+        config = File.read(bind_source(args, File.join(home, ".vibe/config.toml")))
+        assert_match(/\Aactive_model = "x"\nsocket = .*v\.sock/, config)
+        assert_equal 1, args.each_cons(3).count { |_, _, dest| dest == File.join(home, ".vibe/config.toml") }
+        assert_equal "active_model = \"x\"\n", File.read(File.join(home, ".vibe/config.toml"))
+      end
+    end
+  end
+
+  # Without a sign-in on the host, the host's config as it is, and why.
+  def test_vibe_without_a_sign_in_keeps_the_host_s_config
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".vibe"))
+      File.write(File.join(home, ".vibe/config.toml"), "active_model = \"x\"\n")
+      python = File.join(home, "python3")
+      File.write(python, "#!/bin/sh\necho 'no Vibe credential on the host (missing)' >&2; exit 1\n")
+      File.chmod(0o755, python)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = nil
+        _, err = with_home(home) do
+          capture_io do
+            args = SandboxLib.build_base_args(project, git_rw: false, vibe: { python: python, socket: "/run/v.sock" })
+          end
+        end
+        assert_match(/vibe has no Mistral credential in this sandbox: no Vibe credential on the host/, err)
+        assert_equal "active_model = \"x\"\n", File.read(bind_source(args, File.join(home, ".vibe/config.toml")))
+      end
+    end
+  end
+
   # Sessions written inside survive the next launch: --resume works.
   def test_state_written_inside_survives_a_relaunch
     Dir.mktmpdir("agents-home-") do |home|

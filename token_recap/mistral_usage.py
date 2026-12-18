@@ -1,8 +1,10 @@
 """Mistral's monthly budgets, read live from the public billing API.
 
-Vibe's own footer reads them from `GET /v1/billing/budget` with the API key it
-keeps in ~/.vibe/.env, so this does the same. The key is only ever read at
-run time, from the environment or that file.
+Vibe's own footer reads them from `GET /v1/billing/budget`, so this does the
+same, with an API key from the environment or ~/.vibe/.env, else with Vibe's
+sign-in (a Mistral account, its tokens in the OS keyring), which
+vibe_credential.py turns into request headers with Vibe's own code. Read at
+run time, never kept.
 
 A paid plan has two budgets, both refilled on the subscription's day of the
 month. Since 2026-12-01 only Mistral's own products (Vibe CLI) draw on the
@@ -13,9 +15,13 @@ smaller API budget instead.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +33,7 @@ BUDGET_URL = "https://api.mistral.ai/v1/billing/budget"
 VIBE_ENV = Path.home() / ".vibe" / ".env"
 _KEY_VAR = "MISTRAL_API_KEY"
 _CURRENCY = {"EUR": "€", "USD": "$"}
+CREDENTIAL_HELPER = Path(__file__).with_name("vibe_credential.py")
 
 
 @dataclass(frozen=True)
@@ -96,12 +103,50 @@ def parse_budgets(body: Any) -> MistralBudgets | None:
     return MistralBudgets(vibe, parse_budget(body, "api_budget"))
 
 
-def fetch_budget(key: str, timeout: float = 5.0) -> MistralBudgets | str:
-    """The budgets, or why there are none."""
-    request = urllib.request.Request(
-        BUDGET_URL,
-        headers={"Authorization": f"Bearer {key}", "User-Agent": "token-recap"},
-    )
+def vibe_python(path: str | None = None) -> str | None:
+    """Vibe's own Python, from the shebang of `vibe` on PATH or in
+    ~/.local/bin (uv installs it as a tool, in its own environment)."""
+    if path is None:
+        path = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local" / "bin")])
+    vibe = shutil.which("vibe", path=path)
+    if vibe is None:
+        return None
+    try:
+        with open(vibe, "rb") as script:
+            first = script.readline().decode(errors="replace")
+    except OSError:
+        return None
+    match = re.fullmatch(r"#!(\S+python\S*)\s*", first)
+    return match[1] if match and os.access(match[1], os.X_OK) else None
+
+
+def vibe_headers(python: str | None, helper: Path = CREDENTIAL_HELPER) -> dict[str, str] | str:
+    """The headers of Vibe's sign-in on this machine, or why there are none."""
+    if python is None:
+        return "no Mistral API key, and no vibe to sign in with"
+    try:
+        done = subprocess.run(
+            [python, "-I", str(helper), "headers"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "vibe's sign-in did not answer"
+    if done.returncode != 0:
+        lines = done.stderr.strip().splitlines()
+        return lines[-1] if lines else "vibe's sign-in failed"
+    try:
+        found: Any = json.loads(done.stdout)
+    except ValueError:
+        return "vibe's sign-in printed no headers"
+    if not isinstance(found, dict) or not all(isinstance(v, str) for v in cast(dict[Any, Any], found).values()):
+        return "vibe's sign-in printed no headers"
+    return cast(dict[str, str], found)
+
+
+def fetch_budget(credential: str | dict[str, str], timeout: float = 5.0) -> MistralBudgets | str:
+    """The budgets, or why there are none: credential is an API key or the
+    headers of a sign-in."""
+    headers = {"Authorization": f"Bearer {credential}"} if isinstance(credential, str) else dict(credential)
+    request = urllib.request.Request(BUDGET_URL, headers={**headers, "User-Agent": "token-recap"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body: Any = json.loads(response.read())
@@ -113,8 +158,13 @@ def fetch_budget(key: str, timeout: float = 5.0) -> MistralBudgets | str:
     return parse_budgets(body) or "no Vibe budget in the billing answer"
 
 
-def read_mistral(env: Mapping[str, str], dotenv: Path = VIBE_ENV) -> MistralBudgets | str:
+def read_mistral(
+    env: Mapping[str, str],
+    dotenv: Path = VIBE_ENV,
+    sign_in: Callable[[], dict[str, str] | str] = lambda: vibe_headers(vibe_python()),
+) -> MistralBudgets | str:
     key = mistral_key(env, dotenv)
-    if key is None:
-        return f"no Mistral API key (${_KEY_VAR} or {dotenv})"
-    return fetch_budget(key)
+    credential = key if key is not None else sign_in()
+    if isinstance(credential, str) and key is None:
+        return credential  # why there is no sign-in
+    return fetch_budget(credential)

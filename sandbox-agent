@@ -425,6 +425,9 @@ store = SandboxLib.agent_store(home, project_dir)
 seed = SandboxLib.launch_seed(store)
 # The program asked for, before the multiplexer wraps the command.
 keep_opencode = (SandboxLib.harnesses_in(cmd) & %w[opencode opencode-free]).any?
+# vibe signs in through the host (sandbox-vibe.rb): whichever pane opens it.
+vibe_python = SandboxVibe.python if File.directory?(File.join(home, ".vibe"))
+vibe = { python: vibe_python, socket: File.join(socket_dir, SandboxVibe::SOCKET) } if vibe_python
 args = SandboxLib.build_base_args(
   project_dir,
   git_rw: git_rw,
@@ -432,8 +435,10 @@ args = SandboxLib.build_base_args(
   extra_env: flags[:setenv],
   claude_login: SandboxLib.claude_login?(cmd),
   store: store,
-  seed: seed
+  seed: seed,
+  vibe: vibe
 )
+SandboxVibe.serve(vibe[:socket], vibe[:python]) if vibe
 
 begin
   args.concat(SandboxLib.share_args(project_dir, flags[:shares]))
