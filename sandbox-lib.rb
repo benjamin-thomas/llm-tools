@@ -950,6 +950,11 @@ module SandboxLib
     .config/kimi/agents
   ].freeze
 
+  # Seed entries written for the launch rather than copied from the host.
+  # vibe's trust file: see vibe_trust_for.
+  VIBE_TRUST = ".vibe/trusted_folders.toml"
+  GENERATED_SEED = [VIBE_TRUST].freeze
+
   # pi's and prime's auth.json: their API keys, never an OAuth login.
   API_KEY_AUTH = %w[.pi/agent/auth.json .prime/agent/auth.json].freeze
 
@@ -1074,7 +1079,7 @@ module SandboxLib
   # it): removed, never followed. Only straight under an agent's dir, which
   # the sandbox cannot move: deeper, a parent could be a link itself.
   def unplant_links!(homes)
-    AGENT_SEED.each do |entry|
+    (AGENT_SEED + GENERATED_SEED).each do |entry|
       top = AGENT_HOMES.find { |dir| entry.start_with?("#{dir}/") } or next
       first = File.join(homes, top, entry.delete_prefix("#{top}/").split("/").first)
       File.unlink(first) if File.symlink?(first)
@@ -1114,6 +1119,10 @@ module SandboxLib
       entries << entry
     end
     entries |= seed_vibe_config!(home, seed, vibe) if vibe && File.directory?(File.join(home, ".vibe"))
+    if File.directory?(File.join(home, ".vibe"))
+      replace_file(File.join(seed, VIBE_TRUST), vibe_trust_for(project_dir))
+      entries << VIBE_TRUST
+    end
     if File.directory?(File.join(home, ".claude"))
       claude_json = File.join(seed, ".claude.json")
       replace_file(claude_json, claude_json_for(home, project_dir))
@@ -1162,6 +1171,22 @@ module SandboxLib
     projects[project_dir] = (projects[project_dir] || {}).merge("hasTrustDialogAccepted" => true)
     config = host.reject { |key, _| %w[projects githubRepoPaths].include?(key) }
     JSON.generate(config.merge("projects" => projects))
+  end
+
+  # vibe's trusted_folders.toml with this project trusted, and nothing else:
+  # a sandbox's ~/.vibe is the repository's own, so the host's decisions never
+  # reach it, and a trust given inside a worktree would be asked again in the
+  # next one (vibe offers no "trust the repository" there: a worktree's .git
+  # is a file). Like Claude's (claude_json_for). vibe compares resolved paths.
+  # What vibe decides inside lasts for the launch: the file is bound, so its
+  # write fails and vibe keeps the answer in memory.
+  def vibe_trust_for(project_dir)
+    dir = begin
+      File.realpath(project_dir)
+    rescue SystemCallError
+      project_dir
+    end
+    "trusted = [#{JSON.generate(dir)}]\nuntrusted = []\n"
   end
 
   # A new file put in place at once: a sandbox still running keeps the one it

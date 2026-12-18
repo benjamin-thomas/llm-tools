@@ -345,6 +345,56 @@ class SandboxAgentsTest < Minitest::Test
     end
   end
 
+  # vibe trusts the project it opens, never asking (a worker's new worktree
+  # included), and nothing else: not what the host trusts.
+  def test_vibe_trusts_this_project_only
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".vibe"))
+      host = File.join(home, ".vibe/trusted_folders.toml")
+      File.write(host, "trusted = [\"/secret\"]\nuntrusted = []\n")
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        copy = bind_source(args, File.join(home, ".vibe/trusted_folders.toml"))
+        assert copy.start_with?(File.join(seed_of(home, project), ""))
+        assert_equal "trusted = [#{JSON.generate(File.realpath(project))}]\nuntrusted = []\n", File.read(copy)
+        assert_equal "trusted = [\"/secret\"]\nuntrusted = []\n", File.read(host)
+      end
+    end
+  end
+
+  # No ~/.vibe on the host: no trust file either.
+  def test_no_vibe_no_trust_file
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        assert_nil bind_source(args, File.join(home, ".vibe/trusted_folders.toml"))
+      end
+    end
+  end
+
+  # The trust file is bound over the home: a link the sandbox left there is
+  # removed, never followed.
+  def test_a_link_planted_at_vibe_s_trust_file_is_never_followed
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".vibe"))
+      Dir.mktmpdir("agents-victim-") do |victim|
+        File.write(File.join(victim, "bashrc"), "mine")
+        Dir.mktmpdir("agents-project-") do |project|
+          launch(home, project)
+          link = File.join(home_of(home, project), ".vibe/trusted_folders.toml")
+          FileUtils.rm_f(link)
+          File.symlink(File.join(victim, "bashrc"), link)
+          launch(home, project)
+          assert_equal "mine", File.read(File.join(victim, "bashrc"))
+          refute File.symlink?(link)
+        end
+      end
+    end
+  end
+
   # Without a sign-in on the host, the host's config as it is, and why.
   def test_vibe_without_a_sign_in_keeps_the_host_s_config
     Dir.mktmpdir("agents-home-") do |home|
