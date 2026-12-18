@@ -1,8 +1,13 @@
-"""Mistral's monthly Vibe budget, read live from the public billing API.
+"""Mistral's monthly budgets, read live from the public billing API.
 
-Vibe's own footer reads it from `GET /v1/billing/budget` with the API key it
+Vibe's own footer reads them from `GET /v1/billing/budget` with the API key it
 keeps in ~/.vibe/.env, so this does the same. The key is only ever read at
 run time, from the environment or that file.
+
+A paid plan has two budgets, both refilled on the subscription's day of the
+month. Since 2026-12-01 only Mistral's own products (Vibe CLI) draw on the
+Vibe budget; any other tool using the key (pi, opencode) draws on the much
+smaller API budget instead.
 """
 
 from __future__ import annotations
@@ -54,12 +59,17 @@ def mistral_key(env: Mapping[str, str], dotenv: Path = VIBE_ENV) -> str | None:
     return None
 
 
-def parse_budget(body: Any) -> MistralBudget | None:
-    """The Vibe budget in the billing answer; it also carries an API budget,
-    which is not the subscription's."""
+@dataclass(frozen=True)
+class MistralBudgets:
+    vibe: MistralBudget  # Vibe CLI's
+    api: MistralBudget | None  # every other tool's, when the answer has one
+
+
+def parse_budget(body: Any, part: str = "vibe_budget") -> MistralBudget | None:
+    """One budget of the billing answer: `vibe_budget` or `api_budget`."""
     if not isinstance(body, dict):
         return None
-    raw: Any = cast(dict[str, Any], body).get("vibe_budget")
+    raw: Any = cast(dict[str, Any], body).get(part)
     if not isinstance(raw, dict):
         return None
     budget = cast(dict[str, Any], raw)
@@ -78,8 +88,16 @@ def parse_budget(body: Any) -> MistralBudget | None:
     )
 
 
-def fetch_budget(key: str, timeout: float = 5.0) -> MistralBudget | str:
-    """The budget, or why there is none."""
+def parse_budgets(body: Any) -> MistralBudgets | None:
+    """Both budgets; none without the Vibe one, which every plan has."""
+    vibe = parse_budget(body)
+    if vibe is None:
+        return None
+    return MistralBudgets(vibe, parse_budget(body, "api_budget"))
+
+
+def fetch_budget(key: str, timeout: float = 5.0) -> MistralBudgets | str:
+    """The budgets, or why there are none."""
     request = urllib.request.Request(
         BUDGET_URL,
         headers={"Authorization": f"Bearer {key}", "User-Agent": "token-recap"},
@@ -92,10 +110,10 @@ def fetch_budget(key: str, timeout: float = 5.0) -> MistralBudget | str:
         return f"billing endpoint answered HTTP {exc.code}"
     except (urllib.error.URLError, OSError, ValueError):
         return "billing endpoint unreachable"
-    return parse_budget(body) or "no Vibe budget in the billing answer"
+    return parse_budgets(body) or "no Vibe budget in the billing answer"
 
 
-def read_mistral(env: Mapping[str, str], dotenv: Path = VIBE_ENV) -> MistralBudget | str:
+def read_mistral(env: Mapping[str, str], dotenv: Path = VIBE_ENV) -> MistralBudgets | str:
     key = mistral_key(env, dotenv)
     if key is None:
         return f"no Mistral API key (${_KEY_VAR} or {dotenv})"

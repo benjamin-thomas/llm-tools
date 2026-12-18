@@ -10,7 +10,7 @@
 //
 // A card can also carry small lines for caps, in the menu only: the top bar
 // stays one bar per subscription. Claude's 5h window; Go's 5h window and its
-// week, which only cap how fast its month is spent. A cap has no pace to keep
+// week, which only cap how fast its month is spent; Mistral's API budget. A cap has no pace to keep
 // (the 5h opens on the first message), so its colour goes by how full it is
 // alone (grey until it starts to matter). A faint mark still shows where an
 // even pace through it would be: a fill past it is spending too fast.
@@ -36,6 +36,8 @@ const INTERVAL_SECONDS = 60;
 // Claude's, and X would read as xAI. Its Pro Lite plan has no 5h window.
 // OpenCode Go goes by G, on its month: its one budget, which the 5h (20% of
 // it) and the week (50% of it, from Monday 00:00 UTC) only cap.
+// Mistral goes by M, on Vibe CLI's month. Its API cap is the separate, smaller
+// budget every other tool using the key (pi, opencode) draws on.
 // Only the gauges quota-gauges answers with are shown: a subscription it does
 // not read (its ENABLED, in quota_gauges/cli.py) leaves no bar and no card.
 const SHOWN = [
@@ -43,7 +45,7 @@ const SHOWN = [
     ['opencode-month', 'G', 'OpenCode Go', 'month', '#fab283', false,
         [['5h', 'opencode-5h'], ['week', 'opencode-week']]],
     ['codex-week', 'O', 'Codex', 'week', '#c0c4cc', false, []],
-    ['mistral', 'M', 'Mistral', 'month', '#fa520f', false, []],
+    ['mistral', 'M', 'Mistral', 'month', '#fa520f', false, [['API', 'mistral-api']]],
 ];
 // The tones quota-gauges hands out (quota_gauges/gauge.py: tone), lightened
 // to read on a dark bar. Time is plain light grey, as it judges nothing.

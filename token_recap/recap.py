@@ -22,7 +22,7 @@ from token_recap.hyper_usage import (
     hyper_key,
     hyper_used,
 )
-from token_recap.mistral_usage import MistralBudget, read_mistral
+from token_recap.mistral_usage import MistralBudgets, read_mistral
 from token_recap.harness import (
     API_SECTION,
     FREE_SECTION,
@@ -43,6 +43,7 @@ from token_recap.windows import (
     hyper_window,
     last_weekly_reset,
     local_tz,
+    month_before,
     next_weekly_reset,
 )
 
@@ -169,26 +170,34 @@ def hyper_day(now: datetime) -> Window:
 # Hyper is the one allowance shared with another device: its meter counts that
 # device, its token rows only ever count this one.
 _SOURCES = {
-    MISTRAL_SECTION: "Vibe CLI: no usage data available · pi and opencode only",
+    MISTRAL_SECTION: "pi and opencode: the API budget, not Vibe CLI's (quota-gauges shows that one)",
     HYPER_SECTION: "shared account: the meter counts every device, the tokens this one",
 }
 # Whether a full meter can be priced from the tokens beside it. Hyper's meter
 # is daily and shared while its tokens run a month on this machine alone;
-# Mistral's counts Vibe CLI, which the logs never see, so it gives a floor.
+# Mistral's API budget also counts any other use of the key (another machine,
+# a script), which the logs never see, so it gives a floor.
 _CAPACITY = {HYPER_SECTION: "none", MISTRAL_SECTION: "floor"}
 
 
 
-def mistral_window(now: datetime) -> Window:
-    """The calendar month in UTC, which is when the Vibe budget refills."""
-    utc = now.astimezone(timezone.utc)
-    start = utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    if start.month == 12:
-        end = start.replace(year=start.year + 1, month=1)
-    else:
-        end = start.replace(month=start.month + 1)
+def mistral_window(now: datetime, resets: datetime | None) -> Window:
+    """The month up to the budget's stated reset: it refills on the
+    subscription's day, not the 1st. Without a reading, the last 30 days."""
+    if resets is None:
+        return Window("reset not known · last 30 days", now - timedelta(days=30), now)
+    utc = resets.astimezone(timezone.utc)
     # Shown in local time like every other box; only the anchor is UTC.
-    return Window("1st 00:00 UTC", start.astimezone(now.tzinfo), end.astimezone(now.tzinfo))
+    return Window(
+        f"{_ordinal(utc.day)} {utc:%H:%M} UTC",
+        month_before(utc).astimezone(now.tzinfo),
+        utc.astimezone(now.tzinfo),
+    )
+
+
+def _ordinal(day: int) -> str:
+    suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
 
 
 def _span(window: Window) -> tuple[datetime, datetime]:
@@ -231,13 +240,22 @@ def _hyper_meter(balance: float | None, asked: bool, keyed: bool) -> Meter:
     return Meter(None, "not available: credits endpoint unreachable")
 
 
-def _mistral_meter(reading: MistralBudget | str | None) -> Meter:
-    """`reading` is the budget, why there is none, or None when not asked."""
+def _mistral_meter(reading: MistralBudgets | str | None) -> Meter:
+    """The API budget, the one pi and opencode draw on. `reading` is the
+    budgets, why there are none, or None when not asked."""
     if reading is None:
         return Meter(None, "not available: billing endpoint not asked (--offline)")
     if isinstance(reading, str):
         return Meter(None, f"not available: {reading}")
-    return Meter(reading.used, reading.detail)
+    if reading.api is None:
+        return Meter(None, "not available: no API budget in the billing answer")
+    return Meter(reading.api.used, f"API budget: {reading.api.detail}")
+
+
+def _mistral_resets(reading: MistralBudgets | str | None) -> datetime | None:
+    if reading is None or isinstance(reading, str):
+        return None
+    return (reading.api or reading.vibe).resets
 
 
 def _codex_meter(limits: CodexLimits | None) -> Meter:
@@ -262,7 +280,7 @@ def recap_text(
     color: bool | None = None,
     offline: bool = False,
     hyper_auth: Path = OPENCODE_AUTH,
-    mistral: Callable[[], MistralBudget | str] = lambda: read_mistral(os.environ),
+    mistral: Callable[[], MistralBudgets | str] = lambda: read_mistral(os.environ),
     hyper_balance: Callable[[str], float | None] = fetch_hyper_balance,
     codex_auth: Path = CODEX_AUTH,
     agent_homes: Path | None = None,
@@ -302,7 +320,7 @@ def recap_text(
     windows[FREE_SECTION] = windows[API_SECTION]
     windows[OLLAMA_SECTION] = windows[API_SECTION]
     windows[HYPER_SECTION] = hyper_day(now)
-    windows[MISTRAL_SECTION] = mistral_window(now)
+    windows[MISTRAL_SECTION] = mistral_window(now, _mistral_resets(mistral_reading))
     buckets = {name: collect(*_span(windows[name])) for name, _, collect in plans}
 
     # A harness can spend any provider's quota, so its calls are filed under

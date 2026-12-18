@@ -21,7 +21,7 @@ from quota_gauges.install import DEST, install
 from quota_gauges.sources import (
     claude_gauges,
     codex_gauges,
-    mistral_gauge,
+    mistral_gauges,
     opencode_gauges,
 )
 from token_recap.anthropic_usage import best_claude_limits
@@ -49,7 +49,7 @@ def _codex(now: datetime) -> list[Gauge]:
 
 
 def _mistral(now: datetime) -> list[Gauge]:
-    return [mistral_gauge(read_mistral(os.environ), now)]
+    return mistral_gauges(read_mistral(os.environ), now)
 
 
 def _opencode(now: datetime) -> list[Gauge]:
@@ -65,7 +65,7 @@ SOURCES: dict[str, Callable[[datetime], list[Gauge]]] = {
 }
 # The subscriptions held now: only these are read, and the panel shows only
 # what comes back. To take one back up, list it here again.
-ENABLED = ("claude", "opencode")
+ENABLED = ("claude", "opencode", "mistral")
 
 
 def collect(now: datetime) -> list[Gauge]:

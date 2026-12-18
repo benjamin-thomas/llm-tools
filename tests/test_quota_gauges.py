@@ -17,11 +17,11 @@ from quota_gauges.gauge import (
     runs_out_at,
     tone,
 )
-from quota_gauges.sources import claude_gauges, codex_gauges, mistral_gauge
+from quota_gauges.sources import claude_gauges, codex_gauges, mistral_gauges
 from quota_gauges.cli import as_json, render_line
 from token_recap.anthropic_usage import ClaudeLimits, limits_from_statusline
 from token_recap.codex import CodexLimits
-from token_recap.mistral_usage import mistral_key, parse_budget, read_mistral
+from token_recap.mistral_usage import mistral_key, parse_budget, parse_budgets, read_mistral
 from token_recap.windows import Window
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -255,14 +255,15 @@ MISTRAL = {
 
 
 class MistralSourceTest(unittest.TestCase):
-    def _budget(self, body: object = MISTRAL):
-        budget = parse_budget(body)
-        assert budget is not None
-        return budget
+    def _gauges(self, body: object = MISTRAL):
+        budgets = parse_budgets(body)
+        assert budgets is not None
+        return mistral_gauges(budgets, NOW)
 
     def test_the_month_runs_up_to_the_stated_reset(self) -> None:
-        gauge = mistral_gauge(self._budget(), NOW)
+        gauge = self._gauges()[0]
         utc = timezone.utc
+        self.assertEqual(gauge.key, "mistral")
         self.assertEqual(gauge.start, datetime(2026, 10, 1, tzinfo=utc))
         self.assertEqual(gauge.end, datetime(2026, 11, 1, tzinfo=utc))
         assert gauge.used is not None
@@ -273,16 +274,42 @@ class MistralSourceTest(unittest.TestCase):
     def test_a_january_reset_reaches_back_into_december(self) -> None:
         body = json.loads(json.dumps(MISTRAL))
         body["vibe_budget"]["reset_at"] = "2027-01-01T00:00:00Z"
-        gauge = mistral_gauge(self._budget(body), NOW)
-        self.assertEqual(gauge.start, datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual(self._gauges(body)[0].start, datetime(2026, 12, 1, tzinfo=timezone.utc))
 
-    def test_no_budget_says_why(self) -> None:
-        gauge = mistral_gauge("billing endpoint answered HTTP 401", NOW)
-        self.assertIsNone(gauge.used)
-        self.assertEqual(gauge.problem, "billing endpoint answered HTTP 401")
+    def test_the_month_starts_on_the_subscription_day(self) -> None:
+        body = json.loads(json.dumps(MISTRAL))
+        body["vibe_budget"]["reset_at"] = "2027-01-18T00:00:00Z"
+        self.assertEqual(self._gauges(body)[0].start, datetime(2026, 12, 18, tzinfo=timezone.utc))
 
-    def test_the_api_budget_is_not_the_vibe_one(self) -> None:
-        self.assertIsNone(parse_budget({"api_budget": MISTRAL["api_budget"]}))
+    def test_a_day_the_month_before_lacks_is_its_last(self) -> None:
+        body = json.loads(json.dumps(MISTRAL))
+        body["vibe_budget"]["reset_at"] = "2027-03-31T00:00:00Z"
+        self.assertEqual(self._gauges(body)[0].start, datetime(2027, 2, 28, tzinfo=timezone.utc))
+
+    def test_the_api_budget_is_a_cap_of_its_own(self) -> None:
+        """pi and opencode draw on it, not on the Vibe budget."""
+        api = self._gauges()[1]
+        self.assertEqual(api.key, "mistral-api")
+        self.assertFalse(api.paced)
+        self.assertEqual(api.used, 0.5)
+        self.assertEqual(api.detail, "12.75 € of 25.5 €")
+        self.assertEqual(api.end, datetime(2026, 11, 1, tzinfo=timezone.utc))
+
+    def test_an_answer_without_the_api_budget_still_gives_the_vibe_one(self) -> None:
+        vibe, api = self._gauges({"vibe_budget": MISTRAL["vibe_budget"]})
+        self.assertIsNotNone(vibe.used)
+        self.assertIsNone(api.used)
+        self.assertIn("no API budget", api.problem)
+
+    def test_no_budget_says_why_on_both(self) -> None:
+        gauges = mistral_gauges("billing endpoint answered HTTP 401", NOW)
+        self.assertEqual([g.key for g in gauges], ["mistral", "mistral-api"])
+        for gauge in gauges:
+            self.assertIsNone(gauge.used)
+            self.assertEqual(gauge.problem, "billing endpoint answered HTTP 401")
+
+    def test_without_the_vibe_budget_there_is_no_reading(self) -> None:
+        self.assertIsNone(parse_budgets({"api_budget": MISTRAL["api_budget"]}))
 
     def test_a_malformed_answer_is_no_budget(self) -> None:
         self.assertIsNone(parse_budget({"vibe_budget": {"usage_percentage": "x"}}))
@@ -336,7 +363,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(got["tone"], "ok")  # by how full it is, not by pace
 
     def test_a_missing_reading_says_why(self) -> None:
-        line = render_line(mistral_gauge("billing endpoint unreachable", NOW), NOW)
+        line = render_line(mistral_gauges("billing endpoint unreachable", NOW)[0], NOW)
         self.assertIn("billing endpoint unreachable", line)
 
     def test_a_stale_reading_says_how_old(self) -> None:

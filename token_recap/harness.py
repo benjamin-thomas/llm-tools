@@ -45,9 +45,11 @@ OLLAMA_SECTION = "ollama"
 # says whether the flat fee is earning its keep.
 HYPER_SECTION = "hyper"
 
-# Mistral's Le Chat Pro carries a monthly Vibe budget, and this account has
-# no pay-as-you-go, so every call to the "mistral" provider draws on the plan
-# whichever harness placed it. It refills on the 1st at 00:00 UTC.
+# Mistral's paid plan carries two monthly budgets, refilled on the
+# subscription's day, and this account has no pay-as-you-go. Since 2026-12-01
+# the big Vibe budget is Vibe CLI's alone (whose usage no log keeps); a call
+# pi or opencode places with the key draws on the small API budget. So this
+# section is that API budget, as far as the logs see it.
 MISTRAL_SECTION = "mistral"
 
 # The sections whose rows are named for the provider that served the call

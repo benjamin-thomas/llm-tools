@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
@@ -113,3 +114,10 @@ def aware_local(now: datetime | None, tz: tzinfo) -> datetime:
     if now.tzinfo is None:
         return now.replace(tzinfo=tz)
     return now.astimezone(tz)
+
+
+def month_before(moment: datetime) -> datetime:
+    """The same instant a calendar month earlier, on the month's last day
+    when it is shorter: a monthly budget refills on its subscription's day."""
+    year, month = (moment.year - 1, 12) if moment.month == 1 else (moment.year, moment.month - 1)
+    return moment.replace(year=year, month=month, day=min(moment.day, monthrange(year, month)[1]))

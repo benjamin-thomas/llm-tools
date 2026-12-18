@@ -138,8 +138,9 @@ to `~/.local/bin/`.
 ## Token recap and quota gauges
 
 `token-recap` totals this machine's tokens from the agents' local logs, one
-box per subscription over its current window (Claude's week, Mistral's month,
-Hyper's billing month from the 12th), priced at each provider's API list rate.
+box per subscription over its current window (Claude's week, Mistral's month
+from the subscription day, Hyper's billing month from the 12th), priced at
+each provider's API list rate.
 Each box's `used` bar is the provider's own meter (Hyper's is daily, from
 16:33 UTC), with a tick where an even pace would be.
 `quota-gauges` prints just those meters, one line each (`--json` for scripts).
@@ -147,9 +148,14 @@ Codex's is asked of the endpoint behind its `/status` screen, with the login
 in `~/.codex/auth.json`, and falls back to the last one Codex logged. The
 token is never refreshed here: Codex owns that, so run Codex if it expires.
 
-Mistral's Vibe budget is asked of `api.mistral.ai/v1/billing/budget`, as
+Mistral's budgets are asked of `api.mistral.ai/v1/billing/budget`, as
 Vibe's own footer does, with the API key from `$MISTRAL_API_KEY` or Vibe's
-`~/.vibe/.env`, read at run time.
+`~/.vibe/.env`, read at run time. The plan has two, both refilled on the
+subscription's day of the month: the Vibe budget, which since 2026-12-01 only
+Vibe CLI draws on, and the much smaller API budget, which every other tool
+using the key (pi, opencode) draws on. The gauge is the Vibe month; the API
+budget is a cap under it. `token-recap`'s Mistral box counts pi and opencode,
+so its meter is the API budget.
 
 OpenCode Go's three windows (5h, week, month) are asked of opencode itself,
 `opencode api GET /api/experimental/usage/limits`, so the login stays
@@ -159,12 +165,12 @@ it, at 20% and 50% of it. So only the month is paced: an even weekly pace
 would spend it in two weeks.
 
 Only the subscriptions held now are read: `ENABLED` in `quota_gauges/cli.py`
-(Claude and OpenCode Go today). Codex and Mistral keep their code; list them
-there again, reinstall, and their gauges come back, in the panel too.
+(Claude, OpenCode Go and Mistral today). Codex keeps its code; list it
+there again, reinstall, and its gauge comes back, in the panel too.
 
 A GNOME Shell extension (`quota-gauges-gnome/`, GNOME 42) keeps the enabled
-weekly or monthly meters in the top bar, TopHat style: Claude's week (C) and
-OpenCode Go's month (G), with Codex's week (O) and Mistral's month when
+weekly or monthly meters in the top bar, TopHat style: Claude's week (C),
+OpenCode Go's month (G) and Mistral's month (M), with Codex's week (O) when
 enabled, each a small bar coloured by how it stands against an even pace, with
 a white tick at that pace. A click shows a card per meter, with a small bar
 under it for each cap: the 5h window for Claude, the 5h and the week for Go.

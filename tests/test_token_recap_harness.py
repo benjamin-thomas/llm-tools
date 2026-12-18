@@ -27,7 +27,7 @@ from token_recap.catalogue import catalogue_rates, newest_catalogue, refresh_cat
 from token_recap.harness import display_rates
 from token_recap.opencode import collect_opencode
 from token_recap.pi import collect_pi
-from token_recap.mistral_usage import MistralBudget, parse_budget
+from token_recap.mistral_usage import MistralBudgets, parse_budgets
 from token_recap.recap import api_window, mistral_window, recap_text
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -95,8 +95,8 @@ class SectionTest(unittest.TestCase):
                     section_for(provider, sections), OLLAMA_SECTION, provider
                 )
 
-    def test_mistral_is_the_vibe_subscription(self) -> None:
-        """No pay-as-you-go on this account: every Mistral call is the plan."""
+    def test_mistral_is_the_plan_s_api_budget(self) -> None:
+        """No pay-as-you-go on this account: every Mistral call is the plan's."""
         for sections in (PI_SECTIONS, OPENCODE_SECTIONS):
             self.assertEqual(section_for("mistral", sections), MISTRAL_SECTION)
 
@@ -237,7 +237,7 @@ class HyperReportTest(unittest.TestCase):
         tokens: dict[str, object] | None = None,
         *,
         balance: float | None = None,
-        mistral: MistralBudget | str | None = None,
+        mistral: MistralBudgets | str | None = None,
         created: datetime | None = None,
     ) -> str:
         """A one-row report. `balance` stands in for Hyper's live answer and
@@ -291,14 +291,22 @@ class HyperReportTest(unittest.TestCase):
         self.assertIn("used", card)
         self.assertIn("--offline", card)
 
-    def test_the_mistral_card_reads_the_billing_budget(self) -> None:
-        budget = parse_budget({"vibe_budget": {
-            "usage_percentage": 20.0, "initial_budget": 255, "currency": "EUR",
-            "reset_at": "2026-09-01T00:00:00Z",
-        }})
-        card = "\n".join(self._card(self._report("mistral", mistral=budget), "Mistral"))
+    def test_the_mistral_card_reads_the_api_budget(self) -> None:
+        """pi and opencode draw on it since 2026-12-01, not on Vibe's."""
+        budgets = parse_budgets({
+            "vibe_budget": {
+                "usage_percentage": 1.0, "initial_budget": 255, "currency": "EUR",
+                "reset_at": "2026-09-01T00:00:00Z",
+            },
+            "api_budget": {
+                "usage_percentage": 20.0, "initial_budget": 25.5, "currency": "EUR",
+                "reset_at": "2026-09-01T00:00:00Z",
+            },
+        })
+        card = "\n".join(self._card(self._report("mistral", mistral=budgets), "Mistral"))
         self.assertIn("20% · pace 93%", card)
-        self.assertIn("51.00 € of 255 €", card)
+        self.assertIn("API budget: 5.10 € of 25.5 €", card)
+        self.assertIn("not Vibe CLI's", card)
 
     def test_the_mistral_card_says_why_it_has_no_budget(self) -> None:
         reason = "billing endpoint answered HTTP 401"
@@ -350,10 +358,10 @@ class HyperReportTest(unittest.TestCase):
         self.assertIn("glm-5.3-flash (opencode)", card)
         self.assertNotIn("┌─ Pay per token ", report)
 
-    def test_the_mistral_card_says_vibe_is_missing_from_it(self) -> None:
-        """The box is not the whole bill: Vibe CLI's own calls leave no record."""
+    def test_the_mistral_card_says_it_is_not_the_vibe_budget(self) -> None:
+        """Vibe CLI draws on a budget of its own, which no log records."""
         card = "\n".join(self._card(self._report("mistral"), "Mistral"))
-        self.assertIn("Vibe CLI: no usage data available", card)
+        self.assertIn("the API budget, not Vibe CLI's", card)
 
     def test_work_elsewhere_draws_no_hyper_card(self) -> None:
         self.assertNotIn("Charm Hyper", self._report("openrouter"))
@@ -531,22 +539,26 @@ class ApiWindowTest(unittest.TestCase):
 
 
 class MistralWindowTest(unittest.TestCase):
-    """The Vibe budget refills on the 1st at 00:00 UTC, so the box does too."""
+    """The budget refills on the subscription's day, as the billing answer
+    states, so the box does too."""
 
     UTC = timezone.utc
 
-    def test_it_is_the_calendar_month_in_utc(self) -> None:
-        got = mistral_window(datetime(2026, 8, 29, 22, 0, tzinfo=PARIS))
-        self.assertEqual(got.start, datetime(2026, 8, 1, tzinfo=self.UTC))
-        self.assertEqual(got.end, datetime(2026, 9, 1, tzinfo=self.UTC))
+    def test_it_is_the_month_up_to_the_stated_reset(self) -> None:
+        got = mistral_window(datetime(2026, 12, 20, tzinfo=PARIS), datetime(2027, 1, 18, tzinfo=self.UTC))
+        self.assertEqual(got.start, datetime(2026, 12, 18, tzinfo=self.UTC))
+        self.assertEqual(got.end, datetime(2027, 1, 18, tzinfo=self.UTC))
+        self.assertEqual(got.label, "18th 00:00 UTC")
 
-    def test_paris_midnight_on_the_first_is_still_last_month(self) -> None:
-        got = mistral_window(datetime(2026, 9, 1, 1, 30, tzinfo=PARIS))
+    def test_the_first_still_reads_first(self) -> None:
+        got = mistral_window(datetime(2026, 8, 29, tzinfo=PARIS), datetime(2026, 9, 1, tzinfo=self.UTC))
         self.assertEqual(got.start, datetime(2026, 8, 1, tzinfo=self.UTC))
+        self.assertEqual(got.label, "1st 00:00 UTC")
 
-    def test_december_rolls_into_january(self) -> None:
-        got = mistral_window(datetime(2026, 12, 15, tzinfo=PARIS))
-        self.assertEqual(got.end, datetime(2027, 1, 1, tzinfo=self.UTC))
+    def test_without_a_reading_it_is_the_last_30_days(self) -> None:
+        now = datetime(2026, 12, 20, tzinfo=PARIS)
+        got = mistral_window(now, None)
+        self.assertEqual((got.start, got.end), (now - timedelta(days=30), now))
 
 
 class PiCollectorTest(unittest.TestCase):

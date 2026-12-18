@@ -54,7 +54,7 @@
   color: #9a9996;
 }
 
-/* Under a card: its 5h window (Claude, Go) and month (Go), smaller. */
+/* Under a card: its caps (Claude's 5h, Go's 5h and week, Mistral's API), smaller. */
 .qg-five {
   spacing: 10px;
 }

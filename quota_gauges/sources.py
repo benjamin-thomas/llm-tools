@@ -12,8 +12,9 @@ from datetime import datetime, timedelta
 from quota_gauges.gauge import Gauge
 from token_recap.anthropic_usage import ClaudeLimits
 from token_recap.codex import CodexLimits
-from token_recap.mistral_usage import MistralBudget
+from token_recap.mistral_usage import MistralBudgets
 from token_recap.opencode_usage import GoLimits
+from token_recap.windows import month_before
 
 _FIVE_HOURS = timedelta(hours=5)
 
@@ -74,18 +75,31 @@ def codex_gauges(
     return gauges
 
 
-def mistral_gauge(reading: MistralBudget | str, now: datetime) -> Gauge:
-    """`reading` is the budget, or why there is none."""
+def mistral_gauges(reading: MistralBudgets | str, now: datetime) -> list[Gauge]:
+    """Vibe CLI's month, then the API budget every other tool draws on (pi,
+    opencode: since 2026-12-01, not the Vibe one). `reading` is the budgets,
+    or why there are none. The API budget is a cap, judged by how full it is:
+    nothing is lost by leaving it unspent."""
     if isinstance(reading, str):
-        return Gauge("mistral", "Mistral month", None, problem=reading)
-    return Gauge(
-        "mistral",
-        "Mistral month",
-        reading.used,
-        _month_before(reading.resets),
-        reading.resets,
-        detail=reading.detail,
+        return [
+            Gauge("mistral", "Mistral month", None, problem=reading),
+            Gauge("mistral-api", "Mistral API", None, paced=False, problem=reading),
+        ]
+    vibe = reading.vibe
+    gauges = [Gauge(
+        "mistral", "Mistral month", vibe.used,
+        month_before(vibe.resets), vibe.resets, detail=vibe.detail,
+    )]
+    api = reading.api
+    gauges.append(
+        Gauge("mistral-api", "Mistral API", None, paced=False, problem="no API budget in the billing answer")
+        if api is None else
+        Gauge(
+            "mistral-api", "Mistral API", api.used,
+            month_before(api.resets), api.resets, paced=False, detail=api.detail,
+        )
     )
+    return gauges
 
 
 def opencode_gauges(reading: GoLimits | str, now: datetime) -> list[Gauge]:
@@ -112,14 +126,6 @@ def opencode_gauges(reading: GoLimits | str, now: datetime) -> list[Gauge]:
     )
     month = Gauge(
         "opencode-month", "Go month", month_used,
-        _month_before(month_resets), month_resets,
+        month_before(month_resets), month_resets,
     )
     return [five, week, month]
-
-
-def _month_before(moment: datetime) -> datetime:
-    """The same instant a calendar month earlier; the reset is on the 1st."""
-    if moment.month == 1:
-        return moment.replace(year=moment.year - 1, month=12)
-    return moment.replace(month=moment.month - 1)
-
