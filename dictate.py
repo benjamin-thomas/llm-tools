@@ -222,7 +222,22 @@ def recorded_seconds(wav_path: str) -> float:
     return payload / BYTES_PER_SECOND
 
 
+def fix_wav_header(wav_path: str) -> None:
+    """Write the real sizes into the header arecord left unpatched.
+
+    OpenAI rejects the 2GiB placeholder ("This model does not support the
+    format you provided."); Groq and Mistral ignore it.
+    """
+    size = os.path.getsize(wav_path)
+    with open(wav_path, 'r+b') as f:
+        f.seek(4)
+        f.write(struct.pack('<I', size - 8))
+        f.seek(WAV_HEADER_BYTES - 4)
+        f.write(struct.pack('<I', size - WAV_HEADER_BYTES))
+
+
 def transcribe(wav_path: str) -> str:
+    fix_wav_header(wav_path)
     with open(wav_path, 'rb') as f:
         resp = requests.post(
             API_URL,
