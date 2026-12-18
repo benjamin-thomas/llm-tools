@@ -120,10 +120,15 @@ The integration suite also needs Bubblewrap, tmux and Herdr installed at
 `agent-catalog` prints the coding agents this machine can start now, one per
 line: `harness:model:effort`, the slash command that clears the agent's
 context, and its command line, with permission prompts off. The harnesses are
-claude, codex, grok, opencode and pi; their models are asked of them at each
-run. `agent-lib.rb` is the only place that knows a harness's flags, and says
-why vibe is left out and opencode runs as `mini`. pi offers its scoped models (`enabledModels`),
-without them only the models that think.
+claude, codex, grok, opencode, pi and vibe; their models are asked of them at
+each run. `agent-lib.rb` is the only place that knows a harness's flags, and
+says why opencode runs as `mini`. pi offers its scoped models (`enabledModels`),
+without them only the models that think. vibe offers the Mistral catalog it
+last fetched (`~/.vibe/model_catalog_cache.json`, written at its first start),
+at each model's reasoning levels. herdr knows no vibe agent: turn on Vibe's
+own herdr plugin (`enabled_plugins = ["herdr"]` in `~/.vibe/config.toml`) and
+herdr sees its state, but `herdr agent prompt` still refuses it: type into its
+pane with `herdr pane run`.
 
 `agent-pick --choices <file> <role>...` picks an agent per role with fzf,
 remembers the picks in `<file>` and keeps them on Enter at the next run. It

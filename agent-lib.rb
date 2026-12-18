@@ -13,8 +13,15 @@ require "shellwords"
 module AgentCatalog
   module_function
 
-  # Neither vibe (herdr detects no vibe agent, none in 0.9.3: `herdr agent
-  # prompt` and `wait` cannot reach one) nor opencode's full TUI. The TUI is
+  # vibe is offered again (Vibe CLI is the only harness Mistral's plan budget
+  # pays for since 2026-12-01: pi and opencode draw on the small API budget).
+  # herdr has no vibe kind (still none in 0.9.5): Vibe's own herdr plugin
+  # (`enabled_plugins = ["herdr"]` in ~/.vibe/config.toml) reports its state,
+  # so `herdr agent list`, `get`, `rename` and `wait` reach it, but `herdr
+  # agent prompt` refuses it (herdrdev/herdr#4732): type into its pane with
+  # `herdr pane run` instead.
+  #
+  # Not opencode's full TUI. The TUI is
   # fine interactively, and no less safe in a sandbox than mini — same binary,
   # same mounts — but it cannot be started at a pinned model and effort, which
   # is this catalog's contract:
@@ -32,7 +39,7 @@ module AgentCatalog
   # silently, so the variant lists here come from the model catalog. Switch
   # this entry to the TUI when its root command grows a startup model/variant
   # flag — until then, mini only.
-  HARNESSES = %w[claude codex grok opencode opencode-free pi].freeze
+  HARNESSES = %w[claude codex grok opencode opencode-free pi vibe].freeze
   SPEC = %r{\A([a-z][a-z-]*):([A-Za-z0-9][A-Za-z0-9._/\[\]-]*):([a-z]+)\z}
 
   CLAUDE_MODELS = %w[opus fable sonnet haiku].freeze
@@ -48,6 +55,10 @@ module AgentCatalog
   # The effort of an opencode model with no variant: it has a single one, so
   # there is nothing to pin, and it is started without a #variant.
   OPENCODE_ONLY_EFFORT = "default"
+
+  # The effort of a vibe model that lists no reasoning level: it is started
+  # without --thinking.
+  VIBE_ONLY_EFFORT = "default"
 
   # Below this, no room for an agent's session: the speech models sit at 32k,
   # every coding model at 128k or more.
@@ -108,6 +119,7 @@ module AgentCatalog
     when "opencode-free" then AgentCatalog.opencode_models(host.capture("opencode-free", "api", "get", "/api/model"))
     when "codex" then AgentCatalog.codex_models(host.capture("codex", "debug", "models"))
     when "grok" then AgentCatalog.grok_models(host.capture("grok", "models"))
+    when "vibe" then AgentCatalog.vibe_models(host.read(AgentCatalog.vibe_catalog_cache))
     when "pi"
       # Its RPC mode, unlike --list-models, tells each model's thinking levels.
       rpc = host.capture("pi", "--mode", "rpc", "--no-session", input: %({"type":"get_available_models"}\n))
@@ -128,6 +140,9 @@ module AgentCatalog
          -c check_for_update_on_startup=false]
     when "grok" then %W[grok --yolo -m #{model} --reasoning-effort #{effort}]
     when "pi" then %W[pi --model #{model} --thinking #{effort}]
+    when "vibe"
+      # The catalog's id is a name --model takes, as are its aliases.
+      %W[vibe --auto-approve --model #{model}] + (effort == VIBE_ONLY_EFFORT ? [] : %W[--thinking #{effort}])
     when "opencode"
       # mini, not the TUI: only mini takes the #variant (see the header). The
       # inline CLI config auto-accepts permissions — the sandbox is the
@@ -202,6 +217,25 @@ module AgentCatalog
 
       efforts = (row["variants"] || []).map { |v| v.is_a?(Hash) ? v["id"] : v }.compact.uniq
       ["#{row['providerID']}/#{row['id']}", efforts.empty? ? [OPENCODE_ONLY_EFFORT] : efforts]
+    end
+  rescue JSON::ParserError
+    []
+  end
+
+  def vibe_catalog_cache = File.join(ENV["VIBE_HOME"] || File.join(Dir.home, ".vibe"), "model_catalog_cache.json")
+
+  # The models of the Mistral catalog vibe last fetched (it caches one per
+  # account: the latest is taken), those that call tools, at the reasoning
+  # levels each lists. vibe offers no listing command, and this cache is what
+  # its own picker shows; it is written at its first start.
+  def vibe_models(json)
+    accounts = JSON.parse(json.to_s)
+    latest = accounts.values.select { |entry| entry.is_a?(Hash) }.max_by { |entry| entry["stored_at_timestamp"].to_i }
+    (latest&.dig("payload", "models") || []).filter_map do |row|
+      next unless row["id"] && row.dig("capabilities", "function_calling")
+
+      levels = row.dig("parameters", "reasoning") || []
+      [row["id"], levels.empty? ? [VIBE_ONLY_EFFORT] : levels]
     end
   rescue JSON::ParserError
     []

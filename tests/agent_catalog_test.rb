@@ -2,6 +2,7 @@
 # Run: /usr/bin/ruby tests/agent_catalog_test.rb
 
 require "minitest/autorun"
+require "json"
 require "tmpdir"
 require_relative "../agent-lib"
 
@@ -91,11 +92,37 @@ class AgentCatalogTest < Minitest::Test
     assert_includes lines(host), "grok:grok-4.5:high\t/clear\tgrok --yolo -m grok-4.5 --reasoning-effort high"
   end
 
-  # Installed, still not offered: see HARNESSES.
-  def test_vibe_is_not_offered
-    host = FakeHost.new(installed: %w[vibe],
-                        files: { File.join(Dir.home, ".vibe", "config.toml") => "active_model = \"glm-5-3\"\n" })
-    assert_empty lines(host)
+  def vibe_host(cache)
+    FakeHost.new(installed: %w[vibe],
+                 files: { File.join(Dir.home, ".vibe", "model_catalog_cache.json") => cache && JSON.generate(cache) })
+  end
+
+  def vibe_model(id, reasoning, tools: true)
+    { "id" => id, "aliases" => [], "parameters" => { "reasoning" => reasoning },
+      "capabilities" => { "completion_chat" => true, "function_calling" => tools } }
+  end
+
+  # The catalog vibe last fetched, at the levels each model lists; one that
+  # calls no tool cannot run an agent.
+  def test_vibe_offers_its_catalog_at_each_model_s_reasoning_levels
+    host = vibe_host(
+      "old-account" => { "stored_at_timestamp" => 1, "payload" => { "models" => [vibe_model("gone", %w[high])] } },
+      "account" => { "stored_at_timestamp" => 2, "payload" => { "models" => [
+        vibe_model("mistral-5-0-flash", %w[low high max]),
+        vibe_model("plain", []),
+        vibe_model("embed", %w[low], tools: false),
+      ] } },
+    )
+    assert_equal %w[vibe:mistral-5-0-flash:low vibe:mistral-5-0-flash:high vibe:mistral-5-0-flash:max
+                    vibe:plain:default], specs(host)
+    assert_includes lines(host),
+                    "vibe:mistral-5-0-flash:max\t/clear\tvibe --auto-approve --model mistral-5-0-flash --thinking max"
+    assert_includes lines(host), "vibe:plain:default\t/clear\tvibe --auto-approve --model plain"
+  end
+
+  # Before its first start, vibe has fetched no catalog.
+  def test_vibe_without_a_catalog_offers_nothing
+    assert_empty lines(vibe_host(nil))
   end
 
   def opencode_host(listing)
