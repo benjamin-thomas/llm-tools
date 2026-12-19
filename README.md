@@ -131,7 +131,9 @@ herdr sees its state, but `herdr agent prompt` still refuses it: type into its
 pane with `herdr pane run`. In `sandbox-agent`, vibe signs in through the
 host: sign in once there (`vibe`, then follow its prompt), and every sandbox's
 vibe asks the host for a 15-minute token when it needs one, never holding the
-sign-in itself (`sandbox-vibe.rb`).
+sign-in itself (`sandbox-vibe.rb`). Each sandbox's `~/.vibe` is its own for
+the launch: a model picked inside changes no other sandbox, nor the host, and
+is gone at the next launch; only the sessions are the repository's.
 
 `agent-pick --choices <file> <role>...` picks an agent per role with fzf,
 remembers the picks in `<file>` and keeps them on Enter at the next run. It

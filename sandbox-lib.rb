@@ -928,6 +928,13 @@ module SandboxLib
   # made inside is lost at the next launch. The host's agent code (AGENT_CODE)
   # comes in read-only on top.
   #
+  # vibe is the exception: its home is the launch's own (bind_vibe_home!), the
+  # seed's .vibe bound whole and writable, so that no sandbox changes what
+  # another's vibe runs on (the model picked inside, its trust, its caches):
+  # vibe saves its config by renaming a new file over it, which a file bound
+  # on its own refuses (EBUSY), and a config in home/ would be every
+  # worktree's. Only its sessions are the repository's (VIBE_SHARED).
+  #
   # Credentials: only those that never rotate are copied (API keys). A refresh
   # token is single use: a copy refreshing it logs the host out. Claude logs
   # in with a long-lived token (`claude setup-token`) kept in
@@ -950,10 +957,13 @@ module SandboxLib
     .config/kimi/agents
   ].freeze
 
-  # Seed entries written for the launch rather than copied from the host.
-  # vibe's trust file: see vibe_trust_for.
+  # vibe's home, the launch's own (bind_vibe_home!), and what it takes from
+  # the repository's: its sessions, for --resume and for an orchestrator
+  # reading its workers'.
+  VIBE_HOME = ".vibe"
+  VIBE_SHARED = %w[logs/session].freeze
+  # vibe's trust file, written for the launch: see vibe_trust_for.
   VIBE_TRUST = ".vibe/trusted_folders.toml"
-  GENERATED_SEED = [VIBE_TRUST].freeze
 
   # pi's and prime's auth.json: their API keys, never an OAuth login.
   API_KEY_AUTH = %w[.pi/agent/auth.json .prime/agent/auth.json].freeze
@@ -1060,26 +1070,73 @@ module SandboxLib
   end
 
   # The repository's home of each agent the host has, bound at the agent's
-  # path, then each seed entry over it, from this launch's seed folder.
+  # path, then each seed entry over it, from this launch's seed folder; vibe's
+  # home, the launch's own (bind_vibe_home!).
   def bind_agent_homes!(args, home, project_dir, store, seed, vibe: nil)
     homes = File.join(store, "home")
     remove_stale_seeds!(store)
     AGENT_HOMES.each do |dir|
       next unless File.directory?(File.join(home, dir))
+      next if dir == VIBE_HOME
 
       FileUtils.mkdir_p(File.join(homes, dir), mode: 0o700)
       args.push(*rw(File.join(homes, dir), File.join(home, dir)))
     end
     unplant_links!(homes)
-    write_seed!(home, seed, project_dir, vibe: vibe).each { |entry| args.push(*rw(File.join(seed, entry), File.join(home, entry))) }
+    write_seed!(home, seed, project_dir, vibe: vibe).each do |entry|
+      next if vibe_entry?(entry) # in vibe's home, bound whole
+
+      args.push(*rw(File.join(seed, entry), File.join(home, entry)))
+    end
+    bind_vibe_home!(args, home, store, seed) if File.directory?(File.join(home, VIBE_HOME))
     link_seeds!(home, store)
+  end
+
+  def vibe_entry?(entry) = entry.start_with?("#{VIBE_HOME}/")
+
+  # vibe's home: this launch's own, the seed's .vibe (its config, trust file
+  # and .env, written there by write_seed!) bound whole and writable. vibe
+  # saves there what it changes inside (a model picked, a folder trusted),
+  # which no other sandbox sees, and the host never reads: it goes with the
+  # seed at the launch's end (remove_seed!). Over it, from the repository's
+  # home, its sessions (VIBE_SHARED); the host's agent code, read-only, comes
+  # later (protect_agent_code!).
+  def bind_vibe_home!(args, home, store, seed)
+    own = File.join(seed, VIBE_HOME)
+    FileUtils.mkdir_p(own)
+    File.chmod(0o700, own)
+    args.push(*rw(own, File.join(home, VIBE_HOME)))
+    VIBE_SHARED.each do |entry|
+      shared = own_dir!(File.join(store, "home"), File.join(VIBE_HOME, entry))
+      next warn("~/#{VIBE_HOME}/#{entry}: not kept in this sandbox (not a folder in its home)") unless shared
+
+      args.push(*rw(shared, File.join(home, VIBE_HOME, entry)))
+    end
+  end
+
+  # A folder of a repository's home, made where it is missing, never through
+  # a link: one a sandbox left on the way is removed (bwrap would follow it
+  # anywhere). nil when something else stands there.
+  def own_dir!(root, entry)
+    FileUtils.mkdir_p(root, mode: 0o700) # the host's: a store's home/, never bound
+    entry.split("/").reduce(root) do |path, part|
+      path = File.join(path, part)
+      File.unlink(path) if File.symlink?(path)
+      Dir.mkdir(path, 0o700) unless File.exist?(path)
+      return nil unless File.directory?(path) && !File.symlink?(path)
+
+      path
+    end
+  rescue SystemCallError
+    nil
   end
 
   # A link the sandbox left where a seed entry is bound (bwrap would fail on
   # it): removed, never followed. Only straight under an agent's dir, which
-  # the sandbox cannot move: deeper, a parent could be a link itself.
+  # the sandbox cannot move: deeper, a parent could be a link itself. Not in
+  # vibe's: nothing is bound over the repository's.
   def unplant_links!(homes)
-    (AGENT_SEED + GENERATED_SEED).each do |entry|
+    AGENT_SEED.reject { |entry| vibe_entry?(entry) }.each do |entry|
       top = AGENT_HOMES.find { |dir| entry.start_with?("#{dir}/") } or next
       first = File.join(homes, top, entry.delete_prefix("#{top}/").split("/").first)
       File.unlink(first) if File.symlink?(first)
@@ -1100,7 +1157,8 @@ module SandboxLib
 
   # Builds a seed folder from the host. Returns the entries it holds, for
   # binding. A seed folder is never bound whole, so its tree is the host's
-  # alone.
+  # alone, bar its .vibe: vibe's home for the launch (bind_vibe_home!), which
+  # the host only removes.
   def write_seed!(home, seed, project_dir, vibe: nil)
     entries = []
     AGENT_SEED.each do |entry|
@@ -1174,12 +1232,11 @@ module SandboxLib
   end
 
   # vibe's trusted_folders.toml with this project trusted, and nothing else:
-  # a sandbox's ~/.vibe is the repository's own, so the host's decisions never
+  # a sandbox's ~/.vibe is the launch's own, so the host's decisions never
   # reach it, and a trust given inside a worktree would be asked again in the
   # next one (vibe offers no "trust the repository" there: a worktree's .git
   # is a file). Like Claude's (claude_json_for). vibe compares resolved paths.
-  # What vibe decides inside lasts for the launch: the file is bound, so its
-  # write fails and vibe keeps the answer in memory.
+  # What vibe decides inside lasts for the launch, in its home.
   def vibe_trust_for(project_dir)
     dir = begin
       File.realpath(project_dir)
@@ -1203,7 +1260,7 @@ module SandboxLib
   # only straight under an agent's dir, which the sandbox cannot move, and
   # never following what is there.
   def link_seeds!(home, store)
-    (AGENT_SEED + [".claude/statusline.rb"]).uniq.each do |entry|
+    (AGENT_SEED + [".claude/statusline.rb"]).uniq.reject { |entry| vibe_entry?(entry) }.each do |entry|
       source = File.join(home, entry)
       next unless File.symlink?(source) && entry.count("/") == 1
 
@@ -1916,7 +1973,7 @@ module SandboxLib
     # out of reach here by design: the seeded config.toml has vibe ask the
     # host for access tokens instead (sandbox-vibe.rb), so a vibe opened later
     # in another pane has them too.
-    # (A home, see "Agent homes".)
+    # (A home, see "Agent homes": the launch's own, bar its sessions.)
 
     # No Electron IDE (VS Code, Devin, Windsurf/codeium): their dirs hold the
     # extensions, tasks and settings the host's IDE runs, so they are never

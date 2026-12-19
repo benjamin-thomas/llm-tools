@@ -202,6 +202,8 @@ class SandboxAgentsTest < Minitest::Test
     args.each_cons(3).select { |flag, _, d| SandboxLib::BIND_FLAGS.include?(flag) && d == dest }.last&.[](1)
   end
 
+  def vibe_home(args, home) = bind_source(args, File.join(home, ".vibe"))
+
   # Each repository gets its own agent homes: what other projects' sessions
   # wrote on the host (history, transcripts) is not there.
   def test_agent_homes_are_private_to_the_repository
@@ -337,9 +339,9 @@ class SandboxAgentsTest < Minitest::Test
             args = SandboxLib.build_base_args(project, git_rw: false, vibe: { python: python, socket: "/run/v.sock" })
           end
         end
-        config = File.read(bind_source(args, File.join(home, ".vibe/config.toml")))
+        config = File.read(File.join(vibe_home(args, home), "config.toml"))
         assert_match(/\Aactive_model = "x"\nsocket = .*v\.sock/, config)
-        assert_equal 1, args.each_cons(3).count { |_, _, dest| dest == File.join(home, ".vibe/config.toml") }
+        assert_equal 0, args.each_cons(3).count { |_, _, dest| dest == File.join(home, ".vibe/config.toml") }
         assert_equal "active_model = \"x\"\n", File.read(File.join(home, ".vibe/config.toml"))
       end
     end
@@ -355,7 +357,7 @@ class SandboxAgentsTest < Minitest::Test
       File.write(host, "trusted = [\"/secret\"]\nuntrusted = []\n")
       Dir.mktmpdir("agents-project-") do |project|
         args = launch(home, project)
-        copy = bind_source(args, File.join(home, ".vibe/trusted_folders.toml"))
+        copy = File.join(vibe_home(args, home), "trusted_folders.toml")
         assert copy.start_with?(File.join(seed_of(home, project), ""))
         assert_equal "trusted = [#{JSON.generate(File.realpath(project))}]\nuntrusted = []\n", File.read(copy)
         assert_equal "trusted = [\"/secret\"]\nuntrusted = []\n", File.read(host)
@@ -363,33 +365,89 @@ class SandboxAgentsTest < Minitest::Test
     end
   end
 
-  # No ~/.vibe on the host: no trust file either.
-  def test_no_vibe_no_trust_file
+  # No ~/.vibe on the host: no vibe home either.
+  def test_no_vibe_no_vibe_home
     Dir.mktmpdir("agents-home-") do |home|
       agent_home(home)
       Dir.mktmpdir("agents-project-") do |project|
         args = launch(home, project)
-        assert_nil bind_source(args, File.join(home, ".vibe/trusted_folders.toml"))
+        assert_nil vibe_home(args, home)
+        assert_nil bind_source(args, File.join(home, ".vibe/logs/session"))
       end
     end
   end
 
-  # The trust file is bound over the home: a link the sandbox left there is
-  # removed, never followed.
-  def test_a_link_planted_at_vibe_s_trust_file_is_never_followed
+  # vibe saves what it changes (a model picked inside) by renaming a new file
+  # over its config, which a file bound on its own refuses: its home is the
+  # launch's own folder, writable, that no other launch sees, the host never
+  # reads, and that goes at the launch's end.
+  def test_vibe_s_home_is_the_launch_s_own
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".vibe"))
+      File.write(File.join(home, ".vibe/config.toml"), "active_model = \"x\"\n")
+      Dir.mktmpdir("agents-project-") do |project|
+        first = launch(home, project)
+        second = launch(home, project)
+        a = vibe_home(first, home)
+        b = vibe_home(second, home)
+        refute_equal a, b
+        [a, b].each { |own| assert own.start_with?(File.join(seed_of(home, project), "")), own }
+        assert_equal "--bind", SandboxLib.effective_bind(first, File.join(home, ".vibe/config.toml"))
+        assert_equal 0o700, File.stat(a).mode & 0o777
+
+        File.write(File.join(a, "config.toml.new"), "active_model = \"y\"\n")
+        File.rename(File.join(a, "config.toml.new"), File.join(a, "config.toml"))
+        assert_equal "active_model = \"x\"\n", File.read(File.join(b, "config.toml"))
+        assert_equal "active_model = \"x\"\n", File.read(File.join(home, ".vibe/config.toml"))
+        assert_equal "active_model = \"x\"\n", File.read(File.join(vibe_home(launch(home, project), home), "config.toml"))
+        refute File.exist?(File.join(home_of(home, project), ".vibe/config.toml"))
+
+        SandboxLib.remove_seed!(File.dirname(a))
+        refute File.exist?(a)
+      end
+    end
+  end
+
+  # Its sessions are the repository's: --resume works, and an orchestrator
+  # reads its workers'. Nothing else of the repository's home comes in.
+  def test_vibe_s_sessions_are_the_repository_s
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      FileUtils.mkdir_p(File.join(home, ".vibe/skills"))
+      Dir.mktmpdir("agents-project-") do |project|
+        first = launch(home, project)
+        sessions = File.join(home_of(home, project), ".vibe/logs/session")
+        assert_equal sessions, bind_source(first, File.join(home, ".vibe/logs/session"))
+        File.write(File.join(sessions, "s.json"), "kept")
+        second = launch(home, project)
+        assert_equal sessions, bind_source(second, File.join(home, ".vibe/logs/session"))
+        assert_equal "kept", File.read(File.join(sessions, "s.json"))
+        assert_equal "--bind", SandboxLib.effective_bind(second, File.join(home, ".vibe/logs/session/s.json"))
+        assert_equal "--ro-bind", SandboxLib.effective_bind(second, File.join(home, ".vibe/skills"))
+        assert_empty(second.each_cons(2).select { |flag, src| SandboxLib::BIND_FLAGS.include?(flag) && src == File.join(home_of(home, project), ".vibe") })
+        assert_empty SandboxLib.invariant_violations(second, home: home, uid: Process.uid).grep(/agent homes|every repository|\.vibe/)
+      end
+    end
+  end
+
+  # The sessions folder is bound from the repository's home, which a sandbox
+  # wrote before: a link left on the way is removed, never followed.
+  def test_a_link_planted_on_the_way_to_vibe_s_sessions_is_never_followed
     Dir.mktmpdir("agents-home-") do |home|
       agent_home(home)
       FileUtils.mkdir_p(File.join(home, ".vibe"))
       Dir.mktmpdir("agents-victim-") do |victim|
         File.write(File.join(victim, "bashrc"), "mine")
         Dir.mktmpdir("agents-project-") do |project|
-          launch(home, project)
-          link = File.join(home_of(home, project), ".vibe/trusted_folders.toml")
-          FileUtils.rm_f(link)
-          File.symlink(File.join(victim, "bashrc"), link)
-          launch(home, project)
-          assert_equal "mine", File.read(File.join(victim, "bashrc"))
-          refute File.symlink?(link)
+          logs = File.join(home_of(home, project), ".vibe/logs")
+          FileUtils.mkdir_p(File.dirname(logs))
+          File.symlink(victim, logs)
+          args = launch(home, project)
+          refute File.symlink?(logs)
+          assert_equal File.join(logs, "session"), bind_source(args, File.join(home, ".vibe/logs/session"))
+          refute(args.any? { |arg| arg.start_with?(victim) })
+          assert_equal ["bashrc"], Dir.children(victim)
         end
       end
     end
@@ -412,7 +470,7 @@ class SandboxAgentsTest < Minitest::Test
           end
         end
         assert_match(/vibe has no Mistral credential in this sandbox: no Vibe credential on the host/, err)
-        assert_equal "active_model = \"x\"\n", File.read(bind_source(args, File.join(home, ".vibe/config.toml")))
+        assert_equal "active_model = \"x\"\n", File.read(File.join(vibe_home(args, home), "config.toml"))
       end
     end
   end
