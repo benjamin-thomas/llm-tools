@@ -89,14 +89,22 @@ def config(text: str, command: list[str], extra: dict[str, str], added: dict[str
         # No key to look for: vibe would greet the sandbox with its sign-in.
         provider["api_key_env_var"] = ""
         provider["extra_headers"] = {**provider.get("extra_headers", {}), **extra}
-    # The catalog's models after the config's own, which win.
+    # The catalog's models after the config's own, which win. An entry with no
+    # name or provider holds only settings of a catalog model (vibe writes one
+    # when such a model's thinking is picked): vibe's catalog layer completes
+    # it at merge, but a sandbox's vibe has no catalog cache, so it is
+    # completed here, by alias as vibe does.
     models: Any = doc.get("models")
     if models is None:
         models = tomlkit.aot()
         doc["models"] = models
+    settings_only = {m.get("alias"): m for m in models if not (m.get("name") and m.get("provider"))}
     taken = {m.get(k) for m in models for k in ("name", "alias")}
     for model in added.get("models", {}).values():
-        if model.get("name") not in taken and model.get("alias") not in taken:
+        if (entry := settings_only.get(model.get("alias"))) is not None:
+            for key, value in model.items():
+                entry.setdefault(key, value)
+        elif model.get("name") not in taken and model.get("alias") not in taken:
             models.append(tomlkit.item(model))
     for key in ("catalog_model_aliases", "catalog_recommended_model"):
         if key in added and key not in doc:
