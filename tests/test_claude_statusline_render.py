@@ -64,6 +64,31 @@ class StatuslineFirstLineTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("ruby"), "ruby not installed")
+class StatuslineEffortTest(unittest.TestCase):
+    """The effort level follows the model name, and the path still starts in
+    the meters' column."""
+
+    def render(self, extra: dict[str, object]) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload: dict[str, object] = {
+                "model": {"display_name": "Opus 5.6"},
+                "workspace": {"project_dir": "/srv/me/app", "current_dir": "/srv/me/app"},
+                **extra,
+            }
+            return lines(payload, Path(tmp))[:2]
+
+    def test_effort_follows_the_model(self) -> None:
+        path, model = self.render({"effort": {"level": "medium"}})
+        self.assertTrue(model.startswith("Opus 5.6 medium  ⟨ ctx: "), model)
+        self.assertEqual(path.index("srv/me/app"), model.index("ctx:"))
+
+    def test_model_without_effort_shows_its_name_alone(self) -> None:
+        path, model = self.render({})
+        self.assertTrue(model.startswith("Opus 5.6  ⟨ ctx: "), model)
+        self.assertEqual(path.index("srv/me/app"), model.index("ctx:"))
+
+
+@unittest.skipUnless(shutil.which("ruby"), "ruby not installed")
 class StatuslineDirectoryTest(unittest.TestCase):
     """The launch directory heads the status line, cut to its last three path
     components, starting in the meters' column. A cd away from it follows."""

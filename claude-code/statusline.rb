@@ -98,6 +98,7 @@ data = JSON.parse($stdin.read)
 # File.write("/tmp/statusline-debug.json", JSON.pretty_generate(data))
 
 model = data.dig("model", "display_name") || "?"
+effort = data.dig("effort", "level") # absent when the model has no effort setting
 left = (data.dig("context_window", "remaining_percentage") || 100).to_i
 
 now = Time.now.to_i
@@ -218,10 +219,13 @@ end
 DIR_LABEL = "Project:"
 OPEN = "  ⟨ " # between the model and the meters; the path line pads to match
 dir = directory(data["workspace"])
-width = dir ? [model.length, DIR_LABEL.length].max : 0
+head = [model, effort].compact.join(" ")
+width = dir ? [head.length, DIR_LABEL.length].max : 0
+padding = " " * [width - head.length, 0].max
+shown_effort = effort ? " #{DIM}#{effort}#{RESET}" : ""
 
 puts "#{DIM}#{DIR_LABEL.ljust(width + OPEN.length)}#{RESET}#{dir}" if dir
-puts "#{CYAN}#{model.ljust(width)}#{RESET}#{FRAME}#{OPEN}#{RESET}#{meters.join(DOT)}#{FRAME} ⟩ left#{RESET}"
+puts "#{CYAN}#{model}#{RESET}#{shown_effort}#{padding}#{FRAME}#{OPEN}#{RESET}#{meters.join(DOT)}#{FRAME} ⟩ left#{RESET}"
 
 # --- Line 2: real-API-price spend + token stats ------------------------------
 #
