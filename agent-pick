@@ -8,8 +8,9 @@
 #
 # The picks are remembered in <file>, one `role=spec` line each. When every
 # role has one still in the catalog, it lists them and keeps them on Enter;
-# `n`, or a role never picked, picks each role again with fzf (harness, model,
-# effort), the remembered one first. Without a terminal it keeps them, or fails.
+# `n` picks each role again with fzf (harness, model, effort), the remembered
+# one first. A role never picked, or gone from the catalog, is picked alone
+# and the others kept. Without a terminal it keeps them, or fails.
 #
 # Prints one line per role, in order: <role><TAB> and agent-catalog's line,
 #

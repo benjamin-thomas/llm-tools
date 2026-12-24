@@ -60,6 +60,12 @@ module AgentCatalog
   # without --thinking.
   VIBE_ONLY_EFFORT = "default"
 
+  # How long this catalog may reuse vibe's cached model catalog. Vibe itself
+  # allows 30 days, but a stale spec here fails a session at start, so a week:
+  # any vibe start rewrites the cache, and past it no vibe model is offered
+  # rather than a dead one.
+  VIBE_CATALOG_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+
   # agy (Antigravity CLI) lists one slug per model and effort,
   # gemini-helium-high: the efforts its --effort knows. A slug ending in none
   # of them is a model with nothing to pin, started as listed.
@@ -125,7 +131,7 @@ module AgentCatalog
     when "opencode-free" then AgentCatalog.opencode_models(host.capture("opencode-free", "api", "get", "/api/model"))
     when "codex" then AgentCatalog.codex_models(host.capture("codex", "debug", "models"))
     when "grok" then AgentCatalog.grok_models(host.capture("grok", "models"))
-    when "vibe" then AgentCatalog.vibe_models(host.read(AgentCatalog.vibe_catalog_cache))
+    when "vibe" then AgentCatalog.vibe_models(host.read(AgentCatalog.vibe_catalog_cache), host.read(AgentCatalog.vibe_config))
     when "agy" then AgentCatalog.agy_models(host.capture("agy", "models"))
     when "pi"
       # Its RPC mode, unlike --list-models, tells each model's thinking levels.
@@ -148,7 +154,7 @@ module AgentCatalog
     when "grok" then %W[grok --yolo -m #{model} --reasoning-effort #{effort}]
     when "pi" then %W[pi --model #{model} --thinking #{effort}]
     when "vibe"
-      # The catalog's id is a name --model takes, as are its aliases.
+      # `model` is the name vibe_models settled on: the one --model accepts.
       %W[vibe --auto-approve --model #{model}] + (effort == VIBE_ONLY_EFFORT ? [] : %W[--thinking #{effort}])
     when "agy" then %W[sh -c #{AgentCatalog.agy_script(model, effort)} agy]
     when "opencode"
@@ -241,23 +247,65 @@ module AgentCatalog
     []
   end
 
-  def vibe_catalog_cache = File.join(ENV["VIBE_HOME"] || File.join(Dir.home, ".vibe"), "model_catalog_cache.json")
+  def vibe_home = ENV["VIBE_HOME"] || File.join(Dir.home, ".vibe")
+
+  def vibe_catalog_cache = File.join(vibe_home, "model_catalog_cache.json")
+
+  def vibe_config = File.join(vibe_home, "config.toml")
 
   # The models of the Mistral catalog vibe last fetched (it caches one per
   # account: the latest is taken), those that call tools, at the reasoning
   # levels each lists. vibe offers no listing command, and this cache is what
-  # its own picker shows; it is written at its first start.
-  def vibe_models(json)
+  # its own picker shows; it is written at its first start. A cache older
+  # than VIBE_CATALOG_MAX_AGE_SECONDS offers nothing.
+  #
+  # The name offered is not always the catalog id: --model takes the key of
+  # vibe's merged config, and a [[models]] entry whose alias differs from the
+  # id (written by vibe itself when it persists a catalog model) makes vibe
+  # reject the id at session start. The user's config alias for the model —
+  # by the entry's name, or by an alias the catalog lists — wins over the id.
+  def vibe_models(json, config_text = nil, now: Time.now.to_i)
     accounts = JSON.parse(json.to_s)
     latest = accounts.values.select { |entry| entry.is_a?(Hash) }.max_by { |entry| entry["stored_at_timestamp"].to_i }
-    (latest&.dig("payload", "models") || []).filter_map do |row|
+    return [] if latest.nil? || now - latest["stored_at_timestamp"].to_i > VIBE_CATALOG_MAX_AGE_SECONDS
+
+    by_name, config_aliases = vibe_config_models(config_text)
+    (latest.dig("payload", "models") || []).filter_map do |row|
       next unless row["id"] && row.dig("capabilities", "function_calling")
 
       levels = row.dig("parameters", "reasoning") || []
-      [row["id"], levels.empty? ? [VIBE_ONLY_EFFORT] : levels]
+      name = by_name[row["id"]] || (row["aliases"] || []).find { |alias_name| config_aliases.include?(alias_name) } || row["id"]
+      [name, levels.empty? ? [VIBE_ONLY_EFFORT] : levels]
     end
   rescue JSON::ParserError
     []
+  end
+
+  # [[name, alias]] pairs of vibe's config [[models]] entries, as
+  # [by_name, aliases]: only the two fields that decide the accepted name.
+  def vibe_config_models(text)
+    by_name = {}
+    aliases = []
+    entry = nil
+    flush = lambda do
+      if entry
+        aliases << entry["alias"] if entry["alias"]
+        by_name[entry["name"]] = entry["alias"] if entry["name"] && entry["alias"]
+      end
+      entry = nil
+    end
+    text.to_s.each_line do |line|
+      if line.match?(/^\s*\[\[models\]\]/)
+        flush.call
+        entry = {}
+      elsif entry && line.match?(/^\s*\[/)
+        flush.call
+      elsif entry && (match = line.match(/^\s*(name|alias)\s*=\s*"([^"]+)"/))
+        entry[match[1]] = match[2]
+      end
+    end
+    flush.call
+    [by_name, aliases]
   end
 
   # `agy models` prints one `<slug><TAB><label>` per model and effort: the
@@ -333,10 +381,16 @@ class AgentPick
 
     roles.each { |role| raise Failed, "bad role (lowercase letters, digits, - and _): #{role.inspect}" unless ROLE.match?(role) }
     agents = roles.to_h { |role| [role, remembered(role)] }
-    unpicked = agents.find { |_role, spec| !@catalog.key?(spec) }&.first
-    raise Failed, "no terminal to pick the #{unpicked} agent" if unpicked && !@tty
+    missing = agents.select { |_role, spec| !@catalog.key?(spec) }
+    raise Failed, "no terminal to pick the #{missing.keys.first} agent" if missing.any? && !@tty
 
-    agents = pick_all(agents) unless !unpicked && keep?(agents)
+    # A role gone from the catalog (renamed, expired) is picked again alone:
+    # one dead spec must not make every role be picked again.
+    if missing.any?
+      agents = pick_all(agents, missing.keys)
+    elsif !keep?(agents)
+      agents = pick_all(agents)
+    end
     agents.map { |role, spec| "#{role}\t#{@catalog.fetch(spec)}" }
   end
 
@@ -359,8 +413,10 @@ class AgentPick
     !%w[n no].include?(@input.gets.to_s.strip.downcase)
   end
 
-  def pick_all(agents)
+  def pick_all(agents, roles_to_pick = agents.keys)
     agents.to_h do |role, spec|
+      next [role, spec] unless roles_to_pick.include?(role)
+
       picked = pick(role, spec.to_s)
       remember(role, picked)
       [role, picked]

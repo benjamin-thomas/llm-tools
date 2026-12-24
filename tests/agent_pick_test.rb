@@ -119,6 +119,18 @@ class AgentPickTest < Minitest::Test
     assert_equal %w[pi claude], @asked.first.last
   end
 
+  # Only the gone role is picked again; a role still in the catalog keeps its
+  # remembered agent without being asked about again.
+  def test_only_the_gone_role_is_picked_again
+    remember("tab1=claude:opus:high\ntab2=pi:hyper/gone:high\n")
+    lines = pick(%w[tab1 tab2])
+    assert_equal ["tab2: harness", "tab2: pi model", "tab2: effort"], @asked.map(&:first)
+    assert_equal ["tab1\tclaude:opus:high\t/clear\tclaude --model opus --effort high",
+                  "tab2\tpi:hyper/glm-5.3:high\t/new\tpi --model hyper/glm-5.3 --thinking high"], lines
+    assert_equal "tab1=claude:opus:high\ntab2=pi:hyper/glm-5.3:high\n", File.read(@choices)
+    refute_match(/Keep/, @err.string)
+  end
+
   def test_a_cancelled_pick_fails
     @answers = [nil]
     assert_raises(AgentPick::Failed) { pick(%w[tab1]) }

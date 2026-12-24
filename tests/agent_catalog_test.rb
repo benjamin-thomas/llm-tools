@@ -92,27 +92,28 @@ class AgentCatalogTest < Minitest::Test
     assert_includes lines(host), "grok:grok-4.5:high\t/clear\tgrok --yolo -m grok-4.5 --reasoning-effort high"
   end
 
-  def vibe_host(cache)
-    FakeHost.new(installed: %w[vibe],
-                 files: { File.join(Dir.home, ".vibe", "model_catalog_cache.json") => cache && JSON.generate(cache) })
+  def vibe_host(cache, config: nil)
+    files = { File.join(Dir.home, ".vibe", "model_catalog_cache.json") => cache && JSON.generate(cache) }
+    files[File.join(Dir.home, ".vibe", "config.toml")] = config if config
+    FakeHost.new(installed: %w[vibe], files: files)
   end
 
-  def vibe_model(id, reasoning, tools: true)
-    { "id" => id, "aliases" => [], "parameters" => { "reasoning" => reasoning },
+  def vibe_model(id, reasoning, aliases: [], tools: true)
+    { "id" => id, "aliases" => aliases, "parameters" => { "reasoning" => reasoning },
       "capabilities" => { "completion_chat" => true, "function_calling" => tools } }
   end
 
   # The catalog vibe last fetched, at the levels each model lists; one that
   # calls no tool cannot run an agent.
   def test_vibe_offers_its_catalog_at_each_model_s_reasoning_levels
-    host = vibe_host(
-      "old-account" => { "stored_at_timestamp" => 1, "payload" => { "models" => [vibe_model("gone", %w[high])] } },
-      "account" => { "stored_at_timestamp" => 2, "payload" => { "models" => [
+    host = vibe_host({
+      "old-account" => { "stored_at_timestamp" => Time.now.to_i - 100, "payload" => { "models" => [vibe_model("gone", %w[high])] } },
+      "account" => { "stored_at_timestamp" => Time.now.to_i - 10, "payload" => { "models" => [
         vibe_model("mistral-5-0-flash", %w[low high max]),
         vibe_model("plain", []),
         vibe_model("embed", %w[low], tools: false),
       ] } },
-    )
+    })
     assert_equal %w[vibe:mistral-5-0-flash:low vibe:mistral-5-0-flash:high vibe:mistral-5-0-flash:max
                     vibe:plain:default], specs(host)
     assert_includes lines(host),
@@ -123,6 +124,41 @@ class AgentCatalogTest < Minitest::Test
   # Before its first start, vibe has fetched no catalog.
   def test_vibe_without_a_catalog_offers_nothing
     assert_empty lines(vibe_host(nil))
+  end
+
+  # Past a week the cached catalog may name models vibe no longer starts:
+  # offer no vibe model rather than a dead spec.
+  def test_vibe_with_a_week_old_catalog_offers_nothing
+    host = vibe_host({
+      "account" => { "stored_at_timestamp" => Time.now.to_i - (8 * 24 * 60 * 60),
+                     "payload" => { "models" => [vibe_model("mistral-5-0-flash", %w[high])] } },
+    })
+    assert_empty lines(host)
+  end
+
+  # Vibe merges its config [[models]] over the catalog: an entry keyed by an
+  # alias other than the catalog id makes vibe reject the id at session
+  # start, so the config's alias is the name to offer — by the entry's name,
+  # or by an alias the catalog itself lists.
+  def test_vibe_offers_the_config_alias_the_user_models_are_keyed_by
+    cache = { "account" => { "stored_at_timestamp" => Time.now.to_i, "payload" => { "models" => [
+      vibe_model("zai-glm-5-3", %w[high], aliases: %w[glm-5-3 zai-glm-latest]),
+    ] } } }
+    by_name = <<~TOML
+      [[models]]
+      name = "zai-glm-5-3"
+      alias = "glm-5-3"
+      provider = "mistral"
+    TOML
+    assert_equal ["vibe:glm-5-3:high"], specs(vibe_host(cache, config: by_name))
+    settings_only = <<~TOML
+      [[models]]
+      alias = "glm-5-3"
+      thinking = "high"
+    TOML
+    assert_equal ["vibe:glm-5-3:high"], specs(vibe_host(cache, config: settings_only))
+    assert_includes lines(vibe_host(cache, config: by_name)),
+                    "vibe:glm-5-3:high\t/clear\tvibe --auto-approve --model glm-5-3 --thinking high"
   end
 
   AGY_MODELS = "gemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\n" \
