@@ -36,9 +36,9 @@ Read a web page or thread aloud:
 
 ## Keybindings
 
-| Shortcut | Action |
-|---|---|
-| Super+F5 | Start recording |
+| Shortcut | Action                      |
+| -------- | --------------------------- |
+| Super+F5 | Start recording             |
 | Super+F6 | Stop recording & transcribe |
 
 ## Architecture
@@ -91,14 +91,14 @@ top left; `SANDBOX_WM=i3` tells agents they can arrange them with `i3-msg`.
 alone stays Chrome's) and never run a command; a bar at the bottom of the
 screen recalls them (printing that fixed line is the only command i3 runs):
 
-| Ctrl+Alt + | Does                          |
-|------------|-------------------------------|
+| Ctrl+Alt + | Does                           |
+| ---------- | ------------------------------ |
 | ← → ↑ ↓    | Focus the next window that way |
-| w          | Tabs                          |
-| s          | Stacked                       |
-| e          | Tiled, toggling the split     |
-| f          | Fullscreen                    |
-| q          | Close the focused window      |
+| w          | Tabs                           |
+| s          | Stacked                        |
+| e          | Tiled, toggling the split      |
+| f          | Fullscreen                     |
+| q          | Close the focused window       |
 
 Existing sessions must be stopped and relaunched with `sandbox-agent` to load
 changes to the relay. Reattaching to a multiplexer or restarting only the agent
