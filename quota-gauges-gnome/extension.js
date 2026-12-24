@@ -38,6 +38,7 @@ const INTERVAL_SECONDS = 60;
 // it) and the week (50% of it, from Monday 00:00 UTC) only cap.
 // Mistral goes by M, on Vibe CLI's month. Its API cap is the separate, smaller
 // budget every other tool using the key (pi, opencode) draws on.
+// Antigravity goes by A, on the week its Gemini models share.
 // Only the gauges quota-gauges answers with are shown: a subscription it does
 // not read (its ENABLED, in quota_gauges/cli.py) leaves no bar and no card.
 const SHOWN = [
@@ -46,6 +47,7 @@ const SHOWN = [
         [['5h', 'opencode-5h'], ['week', 'opencode-week']]],
     ['codex-week', 'O', 'Codex', 'week', '#c0c4cc', false, []],
     ['mistral', 'M', 'Mistral', 'month', '#fa520f', false, [['API', 'mistral-api']]],
+    ['agy-week', 'A', 'Antigravity', 'week', '#4285f4', false, []],
 ];
 // The tones quota-gauges hands out (quota_gauges/gauge.py: tone), lightened
 // to read on a dark bar. Time is plain light grey, as it judges nothing.

@@ -108,10 +108,10 @@ class SourceTest(unittest.TestCase):
 
 class EnabledTest(unittest.TestCase):
     def test_only_the_held_subscriptions_are_read(self) -> None:
-        self.assertEqual(ENABLED, ("claude", "opencode", "mistral"))
+        self.assertEqual(ENABLED, ("claude", "opencode", "mistral", "agy"))
 
     def test_the_lapsed_ones_are_kept_to_switch_back_on(self) -> None:
-        self.assertLessEqual({"claude", "codex", "mistral", "opencode"}, set(SOURCES))
+        self.assertLessEqual({"claude", "codex", "mistral", "opencode", "agy"}, set(SOURCES))
 
 
 if __name__ == "__main__":

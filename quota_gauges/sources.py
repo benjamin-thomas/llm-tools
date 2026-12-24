@@ -1,8 +1,8 @@
 """Each provider's meter, turned into Gauges.
 
 The readings themselves live in token_recap (anthropic_usage, openai_usage,
-mistral_usage, opencode_usage), which both tools share. The mapping here is pure and takes
-whatever the fetch produced (None, or why there is none), so every source is testable offline.
+mistral_usage, opencode_usage, agy_usage), which both tools share. The mapping here is pure
+and takes whatever the fetch produced (None, or why there is none), so every source is testable offline.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from quota_gauges.gauge import Gauge
+from token_recap.agy_usage import AgyWeek
 from token_recap.anthropic_usage import ClaudeLimits
 from token_recap.codex import CodexLimits
 from token_recap.mistral_usage import MistralBudgets
@@ -129,3 +130,14 @@ def opencode_gauges(reading: GoLimits | str, now: datetime) -> list[Gauge]:
         month_before(month_resets), month_resets,
     )
     return [five, week, month]
+
+
+def agy_gauges(reading: AgyWeek | str, now: datetime) -> list[Gauge]:
+    """Antigravity's week, over the seven days before its reset. `reading` is
+    the week, or why there is none."""
+    if isinstance(reading, str):
+        return [Gauge("agy-week", "Agy week", None, problem=reading)]
+    return [Gauge(
+        "agy-week", "Agy week", reading.used,
+        reading.resets - timedelta(days=7), reading.resets,
+    )]

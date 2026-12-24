@@ -39,7 +39,7 @@ module AgentCatalog
   # silently, so the variant lists here come from the model catalog. Switch
   # this entry to the TUI when its root command grows a startup model/variant
   # flag — until then, mini only.
-  HARNESSES = %w[claude codex grok opencode opencode-free pi vibe].freeze
+  HARNESSES = %w[claude codex grok opencode opencode-free pi vibe agy].freeze
   SPEC = %r{\A([a-z][a-z-]*):([A-Za-z0-9][A-Za-z0-9._/\[\]-]*):([a-z]+)\z}
 
   CLAUDE_MODELS = %w[opus fable sonnet haiku].freeze
@@ -59,6 +59,12 @@ module AgentCatalog
   # The effort of a vibe model that lists no reasoning level: it is started
   # without --thinking.
   VIBE_ONLY_EFFORT = "default"
+
+  # agy (Antigravity CLI) lists one slug per model and effort,
+  # gemini-helium-high: the efforts its --effort knows. A slug ending in none
+  # of them is a model with nothing to pin, started as listed.
+  AGY_EFFORTS = %w[none low medium high xhigh max].freeze
+  AGY_ONLY_EFFORT = "default"
 
   # Below this, no room for an agent's session: the speech models sit at 32k,
   # every coding model at 128k or more.
@@ -120,6 +126,7 @@ module AgentCatalog
     when "codex" then AgentCatalog.codex_models(host.capture("codex", "debug", "models"))
     when "grok" then AgentCatalog.grok_models(host.capture("grok", "models"))
     when "vibe" then AgentCatalog.vibe_models(host.read(AgentCatalog.vibe_catalog_cache))
+    when "agy" then AgentCatalog.agy_models(host.capture("agy", "models"))
     when "pi"
       # Its RPC mode, unlike --list-models, tells each model's thinking levels.
       rpc = host.capture("pi", "--mode", "rpc", "--no-session", input: %({"type":"get_available_models"}\n))
@@ -143,6 +150,7 @@ module AgentCatalog
     when "vibe"
       # The catalog's id is a name --model takes, as are its aliases.
       %W[vibe --auto-approve --model #{model}] + (effort == VIBE_ONLY_EFFORT ? [] : %W[--thinking #{effort}])
+    when "agy" then %W[sh -c #{AgentCatalog.agy_script(model, effort)} agy]
     when "opencode"
       # mini, not the TUI: only mini takes the #variant (see the header). The
       # inline CLI config auto-accepts permissions — the sandbox is the
@@ -166,6 +174,17 @@ module AgentCatalog
   def opencode_mini(model, effort)
     "exec opencode mini --standalone --model #{Shellwords.escape(AgentCatalog.opencode_model(model, effort))} " \
       '${1:+--prompt "$1"}'
+  end
+
+  # The script that execs agy, its first prompt, if a caller appends one, as
+  # -i's value: agy refuses a positional prompt. --model takes the slug as
+  # `agy models` lists it, effort included. --no-server: never the CLI server
+  # agy can share between sessions, tracked by PID in its home, which the
+  # sandboxes of one repository have in common.
+  def agy_script(model, effort)
+    slug = effort == AGY_ONLY_EFFORT ? model : "#{model}-#{effort}"
+    "exec agy --dangerously-skip-permissions --no-server --model #{Shellwords.escape(slug)} " \
+      '${1:+-i "$1"}'
   end
 
   # Whether a listed model can run a coding agent. Providers also list models
@@ -239,6 +258,14 @@ module AgentCatalog
     end
   rescue JSON::ParserError
     []
+  end
+
+  # `agy models` prints one `<slug><TAB><label>` per model and effort: the
+  # slugs grouped by model, each at the efforts listed for it.
+  def agy_models(text)
+    slugs = text.scan(/^(\S+)\t/).flatten
+    slugs.map { |slug| slug.match(/\A(.+)-(#{AGY_EFFORTS.join("|")})\z/)&.captures || [slug, AGY_ONLY_EFFORT] }
+         .group_by(&:first).map { |model, pairs| [model, pairs.map(&:last)] }
   end
 
   def pi_settings = File.join(ENV["PI_CODING_AGENT_DIR"] || File.join(Dir.home, ".pi", "agent"), "settings.json")

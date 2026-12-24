@@ -120,8 +120,8 @@ The integration suite also needs Bubblewrap, tmux and Herdr installed at
 `agent-catalog` prints the coding agents this machine can start now, one per
 line: `harness:model:effort`, the slash command that clears the agent's
 context, and its command line, with permission prompts off. The harnesses are
-claude, codex, grok, opencode, pi and vibe; their models are asked of them at
-each run. `agent-lib.rb` is the only place that knows a harness's flags, and
+claude, codex, grok, opencode, pi, vibe and agy (Antigravity CLI); their models
+are asked of them at each run. `agent-lib.rb` is the only place that knows a harness's flags, and
 says why opencode runs as `mini`. pi offers its scoped models (`enabledModels`),
 without them only the models that think. vibe offers the Mistral catalog it
 last fetched (`~/.vibe/model_catalog_cache.json`, written at its first start),
@@ -134,6 +134,21 @@ vibe asks the host for a 15-minute token when it needs one, never holding the
 sign-in itself (`sandbox-vibe.rb`). Each sandbox's `~/.vibe` is its own for
 the launch: a model picked inside changes no other sandbox, nor the host, and
 is gone at the next launch; only the sessions are the repository's.
+
+In `sandbox-agent`, agy uses a sign-in of the sandboxes' own, made once for all
+of them: run `sandbox-agent agy-login` on the host, open the URL it prints, and
+paste the code back. It is kept in `~/.sandbox-agent/agy-oauth-token` and given
+to the sandboxes that may start agy; the host's own, in the keyring, never goes
+in (`sandbox-agy.rb`). Run `agy` once on the host first: its first-run screens
+cannot be passed inside. The sandboxes need these lines in
+`~/.sandbox-agent/internet-allowlist` (not `googleapis.com` as a whole, which
+would open every Google Cloud bucket):
+
+```
+daily-cloudcode-pa.googleapis.com
+oauth2.googleapis.com
+www.googleapis.com
+```
 
 `agent-pick --choices <file> <role>...` picks an agent per role with fzf,
 remembers the picks in `<file>` and keeps them on Enter at the next run. It
@@ -175,14 +190,17 @@ window (from the first request) and the week (from Monday 00:00 UTC) only cap
 it, at 20% and 50% of it. So only the month is paced: an even weekly pace
 would spend it in two weeks.
 
+Antigravity's week, shared by its Gemini models, is asked of its own CLI,
+`agy usage --json`, so the login stays agy's.
+
 Only the subscriptions held now are read: `ENABLED` in `quota_gauges/cli.py`
-(Claude, OpenCode Go and Mistral today). Codex keeps its code; list it
+(Claude, OpenCode Go, Mistral and Antigravity today). Codex keeps its code; list it
 there again, reinstall, and its gauge comes back, in the panel too.
 
 A GNOME Shell extension (`quota-gauges-gnome/`, GNOME 42) keeps the enabled
 weekly or monthly meters in the top bar, TopHat style: Claude's week (C),
-OpenCode Go's month (G) and Mistral's month (M), with Codex's week (O) when
-enabled, each a small bar coloured by how it stands against an even pace, with
+OpenCode Go's month (G), Mistral's month (M) and Antigravity's week (A), with
+Codex's week (O) when enabled, each a small bar coloured by how it stands against an even pace, with
 a white tick at that pace. A click shows a card per meter, with a small bar
 under it for each cap: the 5h window for Claude, the 5h and the week for Go.
 A cap is grey until it is 70% full, with a faint mark where an even pace

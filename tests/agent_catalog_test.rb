@@ -125,6 +125,35 @@ class AgentCatalogTest < Minitest::Test
     assert_empty lines(vibe_host(nil))
   end
 
+  AGY_MODELS = "gemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\n" \
+               "gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\nplain\tPlain\n"
+
+  def agy_host(listing = AGY_MODELS)
+    FakeHost.new(installed: %w[agy], outputs: { %w[agy models] => listing })
+  end
+
+  # agy lists a slug per model and effort; its line starts the slug as listed.
+  def test_agy_offers_its_models_at_the_efforts_listed_for_each
+    assert_equal %w[agy:gemini-helium:high agy:gemini-helium:low agy:gemini-4-hydrogen:xhigh agy:plain:default],
+                 specs(agy_host)
+    assert_includes lines(agy_host),
+                    "agy:gemini-4-hydrogen:xhigh\t/clear\tsh -c 'exec agy --dangerously-skip-permissions --no-server " \
+                    "--model gemini-4-hydrogen-xhigh ${1:+-i \"$1\"}' agy"
+  end
+
+  # Signed out, it lists none.
+  def test_agy_offers_nothing_when_its_listing_fails
+    assert_empty lines(agy_host("Error: Please sign in to view available models.\n"))
+  end
+
+  # agy refuses a positional prompt: an appended one goes to -i.
+  def test_agy_starts_with_or_without_a_first_prompt
+    line = lines(agy_host).first
+    args = %w[--dangerously-skip-permissions --no-server --model gemini-helium-high]
+    assert_equal args, run_line("agy", line)
+    assert_equal [*args, "-i", "it's \"the\" brief"], run_line("agy", line, %(it's "the" brief))
+  end
+
   def opencode_host(listing)
     FakeHost.new(installed: %w[opencode], outputs: { %w[opencode api get /api/model] => listing })
   end
@@ -167,17 +196,23 @@ class AgentCatalogTest < Minitest::Test
                  specs(host)
   end
 
-  # The arguments and config the line, run by a shell with any words appended,
-  # hands a stub opencode.
-  def run_opencode_line(line, *appended)
+  # What a stub of the harness, its script given, prints for the line, run by a
+  # shell with any words appended: by default, the arguments it got.
+  def run_line(harness, line, *appended, script: %(printf '%s\\n' "$@"\n))
     Dir.mktmpdir do |dir|
-      File.write(File.join(dir, "opencode"), "#!/bin/sh\necho \"config=$OPENCODE_CLI_CONFIG_CONTENT\"\nprintf '%s\\n' \"$@\"\n")
-      File.chmod(0o755, File.join(dir, "opencode"))
+      File.write(File.join(dir, harness), "#!/bin/sh\n#{script}")
+      File.chmod(0o755, File.join(dir, harness))
       command = [line.split("\t", 3).last, *appended.map { |word| Shellwords.escape(word) }].join(" ")
       out, status = Open3.capture2({ "PATH" => "#{dir}:#{ENV.fetch('PATH')}" }, "bash", "-c", command)
       assert status.success?
       out.lines(chomp: true)
     end
+  end
+
+  # The config and arguments a stub opencode gets.
+  def run_opencode_line(line, *appended)
+    run_line("opencode", line, *appended,
+             script: %(echo "config=$OPENCODE_CLI_CONFIG_CONTENT"\nprintf '%s\\n' "$@"\n))
   end
 
   # A caller types the line as is, then prompts the agent (miriad), or appends

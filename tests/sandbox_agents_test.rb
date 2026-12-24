@@ -365,6 +365,101 @@ class SandboxAgentsTest < Minitest::Test
     end
   end
 
+  def agy_home(home)
+    agent_home(home)
+    %w[.gemini/antigravity-cli/conversations .gemini/config/plugins .config/antigravity].each do |dir|
+      FileUtils.mkdir_p(File.join(home, dir))
+    end
+    File.write(File.join(home, ".gemini/antigravity-cli/conversations/other.db"), "secret")
+    File.write(File.join(home, ".gemini/config/mcp_config.json"), "{}")
+    File.write(File.join(home, ".gemini/antigravity-cli/settings.json"),
+               JSON.generate("model" => "m", "trustedWorkspaces" => ["/secret"]))
+  end
+
+  # Its conversations are the repository's, never the host's.
+  def test_agy_s_home_is_the_repository_s_and_its_host_code_read_only
+    Dir.mktmpdir("agents-home-") do |home|
+      agy_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        %w[.gemini .config/antigravity].each do |dir|
+          assert_equal File.join(home_of(home, project), dir), bind_source(args, File.join(home, dir)), dir
+        end
+        refute File.exist?(File.join(home_of(home, project), ".gemini/antigravity-cli/conversations/other.db"))
+        %w[.gemini/config/plugins .gemini/config/mcp_config.json].each do |path|
+          assert_equal "--ro-bind", SandboxLib.effective_bind(args, File.join(home, path)), path
+        end
+        assert_empty SandboxLib.invariant_violations(args, home: home, uid: Process.uid).grep(/gemini|antigravity/)
+      end
+    end
+  end
+
+  # As vibe: this project trusted, the host's other folders not even named.
+  def test_agy_trusts_this_project_only
+    Dir.mktmpdir("agents-home-") do |home|
+      agy_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        copy = bind_source(launch(home, project), File.join(home, ".gemini/antigravity-cli/settings.json"))
+        assert copy.start_with?(File.join(seed_of(home, project), ""))
+        assert_equal({ "model" => "m", "trustedWorkspaces" => [File.realpath(project)] }, JSON.parse(File.read(copy)))
+        host = JSON.parse(File.read(File.join(home, ".gemini/antigravity-cli/settings.json")))
+        assert_equal ["/secret"], host["trustedWorkspaces"]
+      end
+    end
+  end
+
+  # The first-run screens, passed on the host, are not shown again inside:
+  # they end by saving settings.json, which a file bound alone refuses.
+  def test_agy_does_not_ask_the_first_run_questions_again
+    Dir.mktmpdir("agents-home-") do |home|
+      agy_home(home)
+      entry = ".gemini/antigravity-cli/cache/onboarding.json"
+      FileUtils.mkdir_p(File.dirname(File.join(home, entry)))
+      File.write(File.join(home, entry), %({"onboardingComplete":true}))
+      Dir.mktmpdir("agents-project-") do |project|
+        copy = bind_source(launch(home, project), File.join(home, entry))
+        assert copy.start_with?(File.join(seed_of(home, project), ""))
+        assert_equal %({"onboardingComplete":true}), File.read(copy)
+      end
+    end
+  end
+
+  # The sandboxes' own sign-in: a copy, for the launches that may start agy.
+  def test_agy_signs_in_with_the_sandboxes_own_sign_in
+    Dir.mktmpdir("agents-home-") do |home|
+      agy_home(home)
+      sign_in = JSON.generate("token" => { "refresh_token" => "r" })
+      FileUtils.mkdir_p(File.join(home, ".sandbox-agent"))
+      token, session = [SandboxAgy::TOKEN, SandboxAgy::SESSION].map { |entry| File.join(home, entry) }
+      Dir.mktmpdir("agents-project-") do |project|
+        assert_nil bind_source(launch(home, project), token), "no sign-in made yet"
+        File.write(SandboxAgy.token_file(home), sign_in)
+        args = launch(home, project)
+        copy = bind_source(args, token)
+        assert copy.start_with?(File.join(seed_of(home, project), ""))
+        assert_equal sign_in, File.read(copy)
+        assert_equal 0o600, File.stat(copy).mode & 0o777
+        assert_equal "", File.read(bind_source(args, session))
+        refute File.exist?(File.join(home_of(home, project), SandboxAgy::TOKEN))
+        assert_empty SandboxLib.invariant_violations(args, home: home, uid: Process.uid).grep(/gemini|antigravity|agy/)
+        other = nil
+        with_home(home) { capture_io { other = SandboxLib.build_base_args(project, git_rw: false, agy_login: false) } }
+        [token, session].each { |path| assert_nil bind_source(other, path) }
+      end
+    end
+  end
+
+  def test_no_agy_no_agy_home
+    Dir.mktmpdir("agents-home-") do |home|
+      agent_home(home)
+      Dir.mktmpdir("agents-project-") do |project|
+        args = launch(home, project)
+        assert_nil bind_source(args, File.join(home, ".gemini"))
+        assert_nil bind_source(args, File.join(home, ".gemini/antigravity-cli/settings.json"))
+      end
+    end
+  end
+
   # No ~/.vibe on the host: no vibe home either.
   def test_no_vibe_no_vibe_home
     Dir.mktmpdir("agents-home-") do |home|
@@ -697,6 +792,11 @@ class SandboxAgentsTest < Minitest::Test
     assert_includes SandboxLib.harnesses_in(catalog), "opencode"
     assert SandboxLib.claude_login?(["env", "A=1", "claude", "--model", "opus"])
     assert SandboxLib.claude_login?(["bash", ".sandbox-shares/host/layout"])
+    agy = ["sh", "-c", "exec agy --no-server ${1:+-i \"$1\"}", "agy", "go"]
+    assert SandboxLib.agy_login?(agy)
+    refute SandboxLib.claude_login?(agy)
+    refute SandboxLib.agy_login?(["claude", "--model", "opus"])
+    assert SandboxLib.agy_login?(["bash", ".sandbox-shares/host/layout"])
   end
 
   # A worktree is believed only when its git dir sits in the main repository's

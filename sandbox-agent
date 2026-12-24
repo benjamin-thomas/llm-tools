@@ -120,6 +120,15 @@ if ARGV.first == "agent-home"
   exit
 end
 
+# `agy-login`: sign the sandboxes' agy in, once for all of them (sandbox-agy.rb).
+if ARGV.first == "agy-login"
+  abort "Usage: sandbox-agent agy-login" unless ARGV.size == 1
+  home = ENV.fetch("HOME")
+  abort "Not signed in: the sandboxes' agy sign-in is unchanged." unless SandboxAgy.login!(home)
+  puts "Kept in #{SandboxAgy.token_file(home)}: every sandbox started from now on uses it."
+  exit
+end
+
 # `promote [<worktree-dir>]`: copy a worktree's approved .sandbox-mounts up to
 # its main checkout. Defaults to cwd, like `allow`.
 if ARGV.first == "promote"
@@ -181,6 +190,10 @@ parser = OptionParser.new do |opts|
   opts.separator "    Print (and create) the host side of every sandbox's ~/.cache, never"
   opts.separator "    the host's own. To warm a part of it, declare copy:~/.cache/<it>."
   opts.separator ""
+  opts.separator "  sandbox-agent agy-login"
+  opts.separator "    Sign agy in for every sandbox, once: open the URL, paste the code."
+  opts.separator "    The host's own sign-in is left alone."
+  opts.separator ""
   opts.separator "  sandbox-agent doctor <project-dir> [--write]"
   opts.separator "    Report what this project must declare in .sandbox-mounts before it"
   opts.separator "    will run: symlinks that leave the project (which are never mounted"
@@ -229,6 +242,7 @@ parser = OptionParser.new do |opts|
   opts.separator "  sandbox-agent . -- kimi -y"
   opts.separator "  sandbox-agent . -- grok-yolo"
   opts.separator "  sandbox-agent . -- vibe-yolo"
+  opts.separator "  sandbox-agent . -- agy --dangerously-skip-permissions"
   opts.separator "  sandbox-agent . -- opencode       # already yolo by default"
   opts.separator "  sandbox-agent . -- pi             # already yolo by default"
   opts.separator "  sandbox-agent . -- omp            # already yolo by default"
@@ -434,6 +448,7 @@ args = SandboxLib.build_base_args(
   command: cmd.first,
   extra_env: flags[:setenv],
   claude_login: SandboxLib.claude_login?(cmd),
+  agy_login: SandboxLib.agy_login?(cmd),
   store: store,
   seed: seed,
   vibe: vibe

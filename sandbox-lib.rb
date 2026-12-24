@@ -41,6 +41,7 @@ require "json"
 require "open3"
 require "shellwords"
 
+require_relative "sandbox-agy"
 require_relative "sandbox-vibe"
 require_relative "sandbox-x11"
 
@@ -872,6 +873,8 @@ module SandboxLib
     .kimi-code/bin
     .vibe/agents .vibe/skills .vibe/prompts
     .prime/agent/extensions .prime/agent/kernel-venv
+    .gemini/config/plugins .gemini/config/skills .gemini/config/rules .gemini/config/hooks.json
+    .gemini/config/mcp_config.json .gemini/antigravity-cli/skills
     .wakatime
   ].freeze
 
@@ -940,10 +943,13 @@ module SandboxLib
   # in with a long-lived token (`claude setup-token`) kept in
   # CLAUDE_OAUTH_TOKEN_FILE, given to every sandbox that does not start another
   # harness. vibe asks the host's sign-in for a 15-minute access token each
-  # time it needs one (sandbox-vibe.rb). Every other login (MCP servers, Codex
-  # by ChatGPT, grok, kimi) is done once inside, per repository, and stays in
-  # its home.
-  AGENT_HOMES = %w[.claude .codex .pi .grok .omp .prime .vibe .kimi .kimi-code .config/kimi].freeze
+  # time it needs one (sandbox-vibe.rb). agy has a sign-in of the sandboxes'
+  # own, made once by `sandbox-agent agy-login` and given like Claude's
+  # (sandbox-agy.rb). Every other login (MCP servers, Codex by ChatGPT, grok,
+  # kimi) is done once inside, per repository, and stays in its home.
+  AGENT_HOMES = %w[
+    .claude .codex .pi .grok .omp .prime .vibe .kimi .kimi-code .config/kimi .gemini .config/antigravity
+  ].freeze
 
   AGENT_SEED = %w[
     .claude/settings.json .claude/keybindings.json .claude/memory .claude/rm-guard .claude/cc-plugin-buddy
@@ -955,6 +961,8 @@ module SandboxLib
     .vibe/config.toml .vibe/.env
     .kimi/config.toml .kimi/device_id
     .config/kimi/agents
+    .gemini/antigravity-cli/keybindings.json
+    .gemini/antigravity-cli/cache/onboarding.json
   ].freeze
 
   # vibe's home, the launch's own (bind_vibe_home!), and what it takes from
@@ -965,12 +973,17 @@ module SandboxLib
   # vibe's trust file, written for the launch: see vibe_trust_for.
   VIBE_TRUST = ".vibe/trusted_folders.toml"
 
+  # agy's settings, written for the launch: see agy_settings_for. Its first-run
+  # screens cannot be passed inside, as they end by saving them: the host's
+  # onboarding.json (AGENT_SEED), which says they were, skips them.
+  AGY_SETTINGS = "#{SandboxAgy::DIR}/settings.json"
+
   # pi's and prime's auth.json: their API keys, never an OAuth login.
   API_KEY_AUTH = %w[.pi/agent/auth.json .prime/agent/auth.json].freeze
 
   # The harnesses that are not Claude: a sandbox starting one of them gets no
   # Claude login (a benchmark of another model has no use for it).
-  OTHER_HARNESSES = %w[opencode opencode-free pi codex grok kimi vibe omp prime-agent].freeze
+  OTHER_HARNESSES = %w[opencode opencode-free pi codex grok kimi vibe agy omp prime-agent].freeze
 
   # Other agents' data under the read-only ~/.local, hidden: sessions too.
   AGENT_DATA = %w[
@@ -1037,12 +1050,15 @@ module SandboxLib
     names & (OTHER_HARNESSES + ["claude"])
   end
 
-  # Claude's token, unless the command runs another agent and not Claude.
+  # An agent's login, unless the command runs other agents and not this one.
   # A command naming none (a layout script, an orchestrator) gets it.
-  def claude_login?(command)
+  def login?(command, agent)
     named = harnesses_in(command)
-    named.empty? || named.include?("claude")
+    named.empty? || named.include?(agent)
   end
+
+  def claude_login?(command) = login?(command, "claude")
+  def agy_login?(command) = login?(command, "agy")
 
   # This launch's seed folder: its own, so two launches of one repository
   # never rebuild the other's (removed when the launch ends, see
@@ -1072,7 +1088,7 @@ module SandboxLib
   # The repository's home of each agent the host has, bound at the agent's
   # path, then each seed entry over it, from this launch's seed folder; vibe's
   # home, the launch's own (bind_vibe_home!).
-  def bind_agent_homes!(args, home, project_dir, store, seed, vibe: nil)
+  def bind_agent_homes!(args, home, project_dir, store, seed, vibe: nil, agy_login: true)
     homes = File.join(store, "home")
     remove_stale_seeds!(store)
     AGENT_HOMES.each do |dir|
@@ -1083,7 +1099,7 @@ module SandboxLib
       args.push(*rw(File.join(homes, dir), File.join(home, dir)))
     end
     unplant_links!(homes)
-    write_seed!(home, seed, project_dir, vibe: vibe).each do |entry|
+    write_seed!(home, seed, project_dir, vibe: vibe, agy_login: agy_login).each do |entry|
       next if vibe_entry?(entry) # in vibe's home, bound whole
 
       args.push(*rw(File.join(seed, entry), File.join(home, entry)))
@@ -1159,7 +1175,7 @@ module SandboxLib
   # binding. A seed folder is never bound whole, so its tree is the host's
   # alone, bar its .vibe: vibe's home for the launch (bind_vibe_home!), which
   # the host only removes.
-  def write_seed!(home, seed, project_dir, vibe: nil)
+  def write_seed!(home, seed, project_dir, vibe: nil, agy_login: true)
     entries = []
     AGENT_SEED.each do |entry|
       source = File.join(home, entry)
@@ -1180,6 +1196,15 @@ module SandboxLib
     if File.directory?(File.join(home, ".vibe"))
       replace_file(File.join(seed, VIBE_TRUST), vibe_trust_for(project_dir))
       entries << VIBE_TRUST
+    end
+    if File.directory?(File.join(home, File.dirname(AGY_SETTINGS)))
+      replace_file(File.join(seed, AGY_SETTINGS), agy_settings_for(home, project_dir))
+      entries << AGY_SETTINGS
+      if agy_login && (token = SandboxAgy.token(home))
+        replace_file(File.join(seed, SandboxAgy::TOKEN), token)
+        replace_file(File.join(seed, SandboxAgy::SESSION), "")
+        entries.push(SandboxAgy::TOKEN, SandboxAgy::SESSION)
+      end
     end
     if File.directory?(File.join(home, ".claude"))
       claude_json = File.join(seed, ".claude.json")
@@ -1244,6 +1269,26 @@ module SandboxLib
       project_dir
     end
     "trusted = [#{JSON.generate(dir)}]\nuntrusted = []\n"
+  end
+
+  # agy's settings.json from the host's, trusting this project and nothing
+  # else: not the folders the host trusts, whose names are other projects'.
+  # Like Claude's (claude_json_for). agy saves its settings by renaming a new
+  # file over this one, which a file bound on its own refuses: a setting
+  # changed inside lasts for the session, and agy says it could not save it.
+  def agy_settings_for(home, project_dir)
+    host = begin
+      JSON.parse(File.read(File.join(home, AGY_SETTINGS)))
+    rescue SystemCallError, JSON::ParserError
+      {}
+    end
+    host = {} unless host.is_a?(Hash)
+    dir = begin
+      File.realpath(project_dir)
+    rescue SystemCallError
+      project_dir
+    end
+    JSON.generate(host.merge("trustedWorkspaces" => [dir]))
   end
 
   # A new file put in place at once: a sandbox still running keeps the one it
@@ -1754,6 +1799,7 @@ module SandboxLib
   #          lives beside the state it writes), so nil is fine.
   #
   # claude_login  give the sandbox Claude's long-lived token (see "Agent homes").
+  # agy_login     give it the sandboxes' agy sign-in (sandbox-agy.rb).
   #
   # store  the repository's agent store (agent_store), computed once by the
   #        caller so the launch and its end agree; computed here when nil.
@@ -1762,8 +1808,8 @@ module SandboxLib
   # vibe   {python:, socket:}: vibe's Python on the host and the socket that
   #        serves the host's tokens (SandboxVibe), for the seeded config.toml;
   #        nil leaves vibe's config as the host has it.
-  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], claude_login: true, store: nil, seed: nil,
-                      vibe: nil)
+  def build_base_args(project_dir, git_rw:, command: nil, extra_env: [], claude_login: true, agy_login: true,
+                      store: nil, seed: nil, vibe: nil)
     # Before anything else: no sandbox may start while the host X server would
     # admit it.
     SandboxX11.close_host_display!
@@ -1855,7 +1901,7 @@ module SandboxLib
     # Every agent's home, ~/.claude.json too: the repository's own, never the
     # host's. See "Agent homes".
     store ||= agent_store(home, project_dir)
-    bind_agent_homes!(args, home, project_dir, store, seed || launch_seed(store), vibe: vibe)
+    bind_agent_homes!(args, home, project_dir, store, seed || launch_seed(store), vibe: vibe, agy_login: agy_login)
     # ~/.claude comes through rw, symlinks and all, so a statusline.rb linked out
     # to a repo dangles in every other project's sandbox. Mount the target ro --
     # the host runs this file on a timer, outside the sandbox. Skipped when it is
@@ -2224,6 +2270,8 @@ module SandboxLib
               *(!git_rw ? ["--setenv", "GIT_OPTIONAL_LOCKS", "0"] : []),
               # Claude's binaries are read-only here: see "Agents".
               "--setenv", "DISABLE_AUTOUPDATER", "1",
+              # agy's too, under ~/.local: it would download an update it cannot install.
+              "--setenv", "AGY_CLI_DISABLE_AUTO_UPDATE", "true",
               # Claude's login, never the host's refresh token: see "Agent homes".
               *(claude_login && claude_oauth_token(home)&.then { |token| ["--setenv", "CLAUDE_CODE_OAUTH_TOKEN", token] } || []),
               # gc and maintenance write at the root of .git, read-only here.

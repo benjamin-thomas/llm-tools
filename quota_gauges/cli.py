@@ -19,11 +19,13 @@ from quota_gauges.gauge import (
 )
 from quota_gauges.install import DEST, install
 from quota_gauges.sources import (
+    agy_gauges,
     claude_gauges,
     codex_gauges,
     mistral_gauges,
     opencode_gauges,
 )
+from token_recap.agy_usage import read_agy
 from token_recap.anthropic_usage import best_claude_limits
 from token_recap.format import fmt_span
 from token_recap.mistral_usage import read_mistral
@@ -56,16 +58,21 @@ def _opencode(now: datetime) -> list[Gauge]:
     return opencode_gauges(read_go(now), now)
 
 
+def _agy(now: datetime) -> list[Gauge]:
+    return agy_gauges(read_agy(), now)
+
+
 # Every source this knows how to read, in the order shown.
 SOURCES: dict[str, Callable[[datetime], list[Gauge]]] = {
     "claude": _claude,
     "codex": _codex,
     "mistral": _mistral,
     "opencode": _opencode,
+    "agy": _agy,
 }
 # The subscriptions held now: only these are read, and the panel shows only
 # what comes back. To take one back up, list it here again.
-ENABLED = ("claude", "opencode", "mistral")
+ENABLED = ("claude", "opencode", "mistral", "agy")
 
 
 def collect(now: datetime) -> list[Gauge]:
