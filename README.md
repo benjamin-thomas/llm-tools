@@ -125,7 +125,10 @@ are asked of them at each run. `agent-lib.rb` is the only place that knows a har
 says why opencode runs as `mini`. pi offers its scoped models (`enabledModels`),
 without them only the models that think. vibe offers the Mistral catalog it
 last fetched (`~/.vibe/model_catalog_cache.json`, written at its first start),
-at each model's reasoning levels. herdr knows no vibe agent: turn on Vibe's
+at each model's reasoning levels, for a week only: past that it offers no vibe
+model until vibe runs again, and under the alias its own config
+(`~/.vibe/config.toml`) keys a model by when that differs from the catalog id.
+herdr knows no vibe agent: turn on Vibe's
 own herdr plugin (`enabled_plugins = ["herdr"]` in `~/.vibe/config.toml`) and
 herdr sees its state, but `herdr agent prompt` still refuses it: type into its
 pane with `herdr pane run`. In `sandbox-agent`, vibe signs in through the
@@ -151,7 +154,8 @@ www.googleapis.com
 ```
 
 `agent-pick --choices <file> <role>...` picks an agent per role with fzf,
-remembers the picks in `<file>` and keeps them on Enter at the next run. It
+remembers the picks in `<file>` and keeps them on Enter at the next run; a role
+gone from the catalog is picked again alone, the others kept. It
 prints `<role><TAB>` followed by the agent's catalog line. Symlink the two
 to `~/.local/bin/`.
 

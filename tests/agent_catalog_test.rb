@@ -157,6 +157,12 @@ class AgentCatalogTest < Minitest::Test
       thinking = "high"
     TOML
     assert_equal ["vibe:glm-5-3:high"], specs(vibe_host(cache, config: settings_only))
+    single_quoted = <<~TOML
+      [[models]]
+      name = 'zai-glm-5-3'
+      alias = 'glm-5-3'
+    TOML
+    assert_equal ["vibe:glm-5-3:high"], specs(vibe_host(cache, config: single_quoted))
     assert_includes lines(vibe_host(cache, config: by_name)),
                     "vibe:glm-5-3:high\t/clear\tvibe --auto-approve --model glm-5-3 --thinking high"
   end

@@ -10,7 +10,9 @@
 #
 # The harnesses are claude, codex, grok, opencode, pi, vibe and agy, those not
 # installed skipped. Their models are asked of them at each run, so a new
-# model shows up without a change here. The command line is quoted for a
+# model shows up without a change here. Vibe's cached catalog counts for a
+# week only, under the alias vibe's own config keys its models by. The command
+# line is quoted for a
 # shell and turns permission prompts off: run it in a sandbox. Each takes a
 # first prompt as one more argument.
 

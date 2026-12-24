@@ -300,8 +300,8 @@ module AgentCatalog
         entry = {}
       elsif entry && line.match?(/^\s*\[/)
         flush.call
-      elsif entry && (match = line.match(/^\s*(name|alias)\s*=\s*"([^"]+)"/))
-        entry[match[1]] = match[2]
+      elsif entry && (match = line.match(/^\s*(name|alias)\s*=\s*(?:"([^"]+)"|'([^']+)')/))
+        entry[match[1]] = match[2] || match[3]
       end
     end
     flush.call
